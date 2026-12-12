@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include <FEXCore/fextl/fmt.h>
 #include <FEXCore/Utils/LogManager.h>
+#include <FEXCore/Utils/TypeDefines.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <windef.h>
 #include <winbase.h>
@@ -248,6 +250,14 @@ bool SupportsTPIDRRO_CPU() {
   }
 
   return false;
+}
+
+uint64_t GetHostPageSize() {
+  FEXUnixLib_GetHostPageSize Args {};
+  if (Available() && Call(FEXUnixLibFunctions::GetHostPageSize, &Args) == STATUS_SUCCESS) {
+    return std::max<uint64_t>(Args.Result, FEXCore::Utils::FEX_PAGE_SIZE);
+  }
+  return FEXCore::Utils::FEX_PAGE_SIZE;
 }
 
 } // namespace FEX::Windows::UnixLib

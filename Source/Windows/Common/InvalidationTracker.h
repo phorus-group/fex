@@ -146,6 +146,10 @@ private:
   // For DEP-promoted regions (originally non-exec), uses PAGE_READONLY/PAGE_READWRITE instead of PAGE_EXECUTE_READ/PAGE_EXECUTE_READWRITE.
   // NOTE: Must be called with IntervalsLock held.
   ULONG GetTrapProt(uint64_t Address) const;
+  uint64_t HostPageBase(uint64_t Address) const;
+  uint64_t HostPageEnd(uint64_t Address) const;
+  bool CanTrapHostPage(uint64_t HostPage) const;
+  void TrapHostPagesLocked(uint64_t Address, uint64_t Size);
   ULONG GetUntrapProt(uint64_t Address) const;
 
   FEXCore::IntervalList<uint64_t> XIntervals;
@@ -172,6 +176,7 @@ private:
   // Set once FEX trapped a page, so FixMemoryInfo has nothing to do before
   std::atomic<bool> AnyTrapped {false};
   const bool GuestQueriesFixed;
+  const uint64_t HostPageSize;
   // [begin, end) of the section between its InvalidateContainingSection and FinishSectionUnmap, and whether a compile
   // asked about it meanwhile, protected by IntervalsLock
   std::pair<uint64_t, uint64_t> UnmappingSection {};

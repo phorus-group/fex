@@ -273,6 +273,11 @@ static NTSTATUS FEXUnixLib_GetPIDHandler(void* _Args) {
   return STATUS_SUCCESS;
 }
 
+static NTSTATUS FEXUnixLib_GetHostPageSizeHandler(void* _Args) {
+  reinterpret_cast<FEXUnixLib_GetHostPageSize*>(_Args)->Result = sysconf(_SC_PAGESIZE);
+  return STATUS_SUCCESS;
+}
+
 static NTSTATUS FEXUnixLib_CheckSupportsTPIDRRO_CPUHandler(void* _Args) {
   auto Args = reinterpret_cast<FEXUnixLib_CheckSupportsTPIDRRO_CPU*>(_Args);
   Args->Result = prctl(PR_GET_TPIDRRO_CPU, 0, 0, 0, 0);
@@ -313,6 +318,7 @@ extern "C" const unixlib_entry_t __wine_unix_call_funcs[] = {
   FEXUnixLib_JITWriteProtectSupportedHandler,
   FEXUnixLib_JITWriteProtectHandler,
   FEXUnixLib_ProbeHardwareTSOHandler,
+  FEXUnixLib_GetHostPageSizeHandler,
 };
 
 static_assert(sizeof(__wine_unix_call_funcs) / sizeof(__wine_unix_call_funcs[0]) == ToUnderlying(FEXUnixLibFunctions::MAX));
