@@ -6,6 +6,14 @@
 #include <winternl.h>
 
 namespace FEX::Windows {
+inline fextl::string ToAnsi(const UNICODE_STRING& Wide) {
+  fextl::string Text(Wide.Length / sizeof(WCHAR) * 4, '\0');
+  DWORD Size {};
+  RtlUnicodeToMultiByteN(Text.data(), Text.size(), &Size, Wide.Buffer, Wide.Length);
+  Text.resize(Size);
+  return Text;
+}
+
 inline fextl::string GetExecutableFilePath() {
   std::array<WCHAR, PATH_MAX> Buf;
   UNICODE_STRING PathW {.Length = 0, .MaximumLength = Buf.size() * sizeof(WCHAR), .Buffer = Buf.data()};
@@ -14,12 +22,7 @@ inline fextl::string GetExecutableFilePath() {
     return {};
   }
 
-  STRING PathA;
-  RtlUnicodeStringToAnsiString(&PathA, &PathW, TRUE);
-  fextl::string Path(PathA.Buffer);
-  RtlFreeAnsiString(&PathA);
-
-  return Path;
+  return ToAnsi(PathW);
 }
 
 inline fextl::string GetSectionFilePath(uint64_t Address) {
@@ -32,12 +35,7 @@ inline fextl::string GetSectionFilePath(uint64_t Address) {
     return {};
   }
 
-  STRING PathA;
-  RtlUnicodeStringToAnsiString(&PathA, &Buffer.Info.SectionFileName, TRUE);
-  fextl::string Path(PathA.Buffer);
-  RtlFreeAnsiString(&PathA);
-
-  return Path;
+  return ToAnsi(Buffer.Info.SectionFileName);
 }
 
 inline std::string_view BaseName(std::string_view Path) {
