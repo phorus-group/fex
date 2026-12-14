@@ -446,6 +446,10 @@ public:
   // guest wrote to the code while it was compiled.
   std::optional<uintptr_t>
   TryCompileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst, bool CheckWritableCode);
+
+  bool CanReuseBlocks(const FEXCore::Core::InternalThreadState* Thread) const;
+  void StoreReusableBlock(FEXCore::Core::InternalThreadState* Thread, const CPU::CPUBackend::CompiledCode& CompiledCode);
+  std::optional<uintptr_t> ReuseBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP);
   uintptr_t CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
 
   FEXCore::JITSymbols Symbols;

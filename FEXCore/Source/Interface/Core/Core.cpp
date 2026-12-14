@@ -8,6 +8,8 @@ desc: Glues Frontend, OpDispatcher and IR Opts & Compilation, LookupCache, Dispa
 $end_info$
 */
 
+#define XXH_STATIC_LINKING_ONLY
+
 #include <cstdint>
 #ifdef ZYDIS_DISASSEMBLER
 #include <Zydis/Zydis.h>
@@ -1104,12 +1106,131 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
   }
 }
 
+static bool CopyGuestCode(fextl::vector<uint8_t>& Code, uint64_t Address, uint64_t Size) {
+  Code.resize(Size);
+  return FEXCore::ArchHelpers::Arm64::FaultSafeCopy(Code.data(), reinterpret_cast<const void*>(Address), Size) == Size;
+}
+
+static std::array<uint64_t, 2> HashGuestRanges(std::span<const std::pair<uint64_t, uint64_t>> Ranges, std::span<const uint8_t> Code, uint64_t CodeBase) {
+  XXH3_state_t State;
+  XXH3_128bits_reset(&State);
+  for (auto [Address, Size] : Ranges) {
+    XXH3_128bits_update(&State, Code.data() + (Address - CodeBase), Size);
+  }
+  const auto Hash = XXH3_128bits_digest(&State);
+  return {Hash.low64, Hash.high64};
+}
+
+bool ContextImpl::CanReuseBlocks(const FEXCore::Core::InternalThreadState* Thread) const {
+  const auto& State = Thread->CurrentFrame->State;
+  return !AreMonoHacksActive() && !State.flags[X86State::RFLAG_TF_RAW_LOC] && !State.Dr7;
+}
+
+void ContextImpl::StoreReusableBlock(FEXCore::Core::InternalThreadState* Thread, const CPU::CPUBackend::CompiledCode& CompiledCode) {
+  const auto BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
+  if (BlockInfo->InValidatedRange) {
+    return;
+  }
+
+  auto Block = fextl::make_shared<GuestToHostMap::ReusableBlock>();
+  uint64_t Begin = ~0ULL;
+  uint64_t End = 0;
+  for (const auto& SubBlock : BlockInfo->Blocks) {
+    if (SubBlock.BlockStatus != Frontend::Decoder::DecodedBlockStatus::SUCCESS) {
+      return;
+    }
+    Block->GuestRanges.emplace_back(SubBlock.Entry, SubBlock.Size);
+    Begin = std::min(Begin, SubBlock.Entry);
+    End = std::max(End, SubBlock.Entry + SubBlock.Size);
+  }
+
+  fextl::vector<uint8_t> Code;
+  if (Begin >= End || !CopyGuestCode(Code, Begin, End - Begin) || !Thread->FrontendDecoder->CodeMatchesDecoded(Begin, Code)) {
+    return;
+  }
+  Block->GuestBegin = Begin;
+  Block->GuestSize = End - Begin;
+  Block->GuestHash = HashGuestRanges(Block->GuestRanges, Code, Begin);
+  Block->Writable = BlockInfo->InWritableRange;
+  Block->CodePages.assign(BlockInfo->CodePages.begin(), BlockInfo->CodePages.end());
+  for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
+    Block->EntryPoints.emplace_back(GuestAddr, reinterpret_cast<uintptr_t>(HostAddr));
+  }
+
+  auto lk = Thread->LookupCache->AcquireWriteLock();
+  for (auto [GuestAddr, HostAddr] : Block->EntryPoints) {
+    Thread->LookupCache->Shared->ReusableBlocks.insert_or_assign(GuestAddr, Block);
+  }
+}
+
+std::optional<uintptr_t> ContextImpl::ReuseBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP) {
+  fextl::shared_ptr<const GuestToHostMap::ReusableBlock> Block;
+  {
+    auto lk = Thread->LookupCache->Shared->AcquireReadLock();
+    const auto& Blocks = Thread->LookupCache->Shared->ReusableBlocks;
+    if (auto It = Blocks.find(GuestRIP); It != Blocks.end()) {
+      Block = It->second;
+    }
+  }
+  if (!Block) {
+    return std::nullopt;
+  }
+
+  bool Writable = false;
+  for (auto [Address, Size] : Block->GuestRanges) {
+    for (const auto End = Address + Size; Address < End;) {
+      const auto Range = SyscallHandler->QueryGuestExecutableRange(Thread, Address);
+      if (!Range.Size || Range.Base > Address || Range.ValidateCode) {
+        return std::nullopt;
+      }
+      Writable |= Range.Writable;
+      Address = Range.Base + Range.Size;
+    }
+  }
+  fextl::vector<uint8_t> Code;
+  const auto CodeUnchanged = [&] {
+    return CopyGuestCode(Code, Block->GuestBegin, Block->GuestSize) &&
+           HashGuestRanges(Block->GuestRanges, Code, Block->GuestBegin) == Block->GuestHash;
+  };
+  if (Writable != Block->Writable || !CodeUnchanged()) {
+    return std::nullopt;
+  }
+
+  fextl::vector<uint64_t> Entrypoints;
+  for (auto [GuestAddr, HostAddr] : Block->EntryPoints) {
+    Entrypoints.push_back(GuestAddr);
+  }
+  for (auto CodePage : Block->CodePages) {
+    Thread->LookupCache->AddBlockExecutableRange(Thread, Entrypoints, CodePage, FEXCore::Utils::FEX_PAGE_SIZE, [&] {
+      SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+    });
+  }
+  if (!CodeUnchanged()) {
+    return std::nullopt;
+  }
+
+  uintptr_t HostCode {};
+  for (auto [GuestAddr, HostAddr] : Block->EntryPoints) {
+    Thread->LookupCache->AddBlockMapping(Thread, GuestAddr, Block->CodePages, reinterpret_cast<void*>(HostAddr));
+    if (GuestAddr == GuestRIP) {
+      HostCode = HostAddr;
+    }
+  }
+  return HostCode;
+}
+
 std::optional<uintptr_t>
 ContextImpl::TryCompileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst, bool CheckWritableCode) {
   // Is the code in the cache?
   // The backends only check L1 and L2, not L3
   if (auto HostCode = Thread->LookupCache->FindBlock(Thread, GuestRIP)) {
     return HostCode;
+  }
+
+  if (!MaxInst && CanReuseBlocks(Thread)) {
+    if (const auto HostCode = ReuseBlock(Thread, GuestRIP)) {
+      return HostCode;
+    }
   }
 
   Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst);
@@ -1281,6 +1402,9 @@ ContextImpl::TryCompileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_
   // Insert to lookup cache
   for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
     Thread->LookupCache->AddBlockMapping(Thread, GuestAddr, CodePages, HostAddr);
+  }
+  if (!MaxInst && NeedsAddGuestCodeRanges && !HasConstantCodeCheck && !(Region && Region->FileStartVA) && CanReuseBlocks(Thread)) {
+    StoreReusableBlock(Thread, CompiledCode);
   }
 
   // Clear any relocations that might have been generated

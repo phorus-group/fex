@@ -7,12 +7,14 @@
 #include <FEXCore/Utils/WritePriorityMutex.h>
 
 #include <FEXCore/fextl/map.h>
+#include <FEXCore/fextl/memory.h>
 #include <FEXCore/fextl/memory_resource.h>
 #include <FEXCore/fextl/robin_map.h>
 #include <FEXCore/fextl/robin_set.h>
 #include <FEXCore/fextl/vector.h>
 #include <FEXCore/fextl/memory_resource.h>
 
+#include <array>
 #include <cstdint>
 #include <span>
 #include <stddef.h>
@@ -89,6 +91,18 @@ struct GuestToHostMap {
   };
 
   fextl::robin_map<uint64_t, BlockEntry> BlockList;
+
+  struct ReusableBlock {
+    fextl::vector<std::pair<uint64_t, uintptr_t>> EntryPoints;
+    fextl::vector<std::pair<uint64_t, uint64_t>> GuestRanges;
+    fextl::vector<uint64_t> CodePages;
+    uint64_t GuestBegin;
+    uint64_t GuestSize;
+    std::array<uint64_t, 2> GuestHash;
+    bool Writable;
+  };
+
+  fextl::robin_map<uint64_t, fextl::shared_ptr<const ReusableBlock>> ReusableBlocks;
 
   fextl::map<uint64_t, fextl::vector<uint64_t>> CodePages;
 
