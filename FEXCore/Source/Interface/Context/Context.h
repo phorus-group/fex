@@ -496,6 +496,7 @@ protected:
       VectorAtomicTSOEmulationEnabled = false;
       MemcpyAtomicTSOEmulationEnabled = false;
     } else {
+      // On macOS the CPU can do this ordering per thread with thread_set_x86_64_compat(), which needs the entitlement com.apple.developer.cross-architecture-support.
       AtomicTSOEmulationEnabled = Config.TSOEnabled;
       VectorAtomicTSOEmulationEnabled = Config.TSOEnabled && Config.VectorTSOEnabled;
       MemcpyAtomicTSOEmulationEnabled = Config.TSOEnabled && Config.MemcpySetTSOEnabled;
