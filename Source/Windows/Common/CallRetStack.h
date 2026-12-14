@@ -45,7 +45,6 @@ bool HandleAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t 
   if (Address >= CallRetStackInfo.AllocationBase && Address < CallRetStackInfo.AllocationEnd) {
     LogMan::Msg::DFmt("Call-ret stack inbalance: {:X}", Address);
     CallRetSPReg = CallRetStackInfo.DefaultLocation;
-    reinterpret_cast<uint64_t*>(CallRetSPReg)[3] = 0;
     return true;
   }
   return false;
