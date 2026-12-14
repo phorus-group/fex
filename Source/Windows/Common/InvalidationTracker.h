@@ -149,6 +149,8 @@ private:
   uint64_t HostPageBase(uint64_t Address) const;
   uint64_t HostPageEnd(uint64_t Address) const;
   bool CanTrapHostPage(uint64_t HostPage) const;
+  template<typename Func>
+  void ForRWXPartsOfHostPage(uint64_t HostPage, Func&& F) const;
   void TrapHostPagesLocked(uint64_t Address, uint64_t Size);
   ULONG GetUntrapProt(uint64_t Address) const;
 

@@ -222,7 +222,7 @@ bool InvalidationTracker::ProtectTakesCodeAway(uint64_t Address, uint64_t Size, 
 
   std::shared_lock Lock(IntervalsLock);
   // Trapped pages are made writable again before the syscall, see UntrapForProtect
-  if (RWXIntervals.Intersect({AlignedBase, AlignedEnd})) {
+  if (RWXIntervals.Intersect({HostPageBase(AlignedBase), HostPageEnd(AlignedEnd)})) {
     return true;
   }
   if (ProtIsEffectivelyExecutable(Prot)) {
@@ -534,10 +534,17 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
 
       // Invalidate, then unprotect the faulting page with the compilation lock held to ensure that any racing invalidations are not dropped.
       const auto Untrap = [this, Page](ULONG Prot) {
-        ULONG TmpProt;
-        void* TmpAddress = reinterpret_cast<void*>(Page);
-        SIZE_T TmpSize = HostPageSize;
-        return NT_SUCCESS(NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, Prot, &TmpProt));
+        fextl::vector<std::pair<uint64_t, uint64_t>> Parts;
+        {
+          std::shared_lock PartsGuard(IntervalsLock);
+          ForRWXPartsOfHostPage(Page, [&](uint64_t Begin, uint64_t End) { Parts.emplace_back(Begin, End); });
+        }
+        return std::ranges::all_of(Parts, [Prot](const auto& Part) {
+          ULONG TmpProt;
+          void* TmpAddress = reinterpret_cast<void*>(Part.first);
+          SIZE_T TmpSize = Part.second - Part.first;
+          return NT_SUCCESS(NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, Prot, &TmpProt));
+        });
       };
       // Wine refuses the writable protections on a copy-on-write view of a section. A write that can't go through
       // either way is the guest's access violation, not one to retry.
@@ -549,7 +556,7 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
       std::unique_lock IntervalsGuard(IntervalsLock);
       if (RWXIntervals.Query(FaultAddress).Enclosed && CountWriteFault(FaultAddress)) {
         LogMan::Msg::DFmt("Checking code instead of trapping writes: {:X} - {:X}", Page, Page + HostPageSize);
-        ValidatedIntervals.Insert({Page, Page + HostPageSize});
+        ForRWXPartsOfHostPage(Page, [&](uint64_t Begin, uint64_t End) { ValidatedIntervals.Insert({Begin, End}); });
         WriteFaults.erase(WriteFaults.lower_bound(Page), WriteFaults.lower_bound(Page + HostPageSize));
       }
     }
@@ -758,12 +765,12 @@ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRangeLocke
         End = std::min(End, HostPage + HostPageSize);
         return {Begin, End - Begin, true, true};
       }
-      Begin = HostPage;
+      Begin = std::max(Begin, HostPage);
       uint64_t Last = HostPage + HostPageSize;
       while (Last < End && CanTrapHostPage(Last)) {
         Last += HostPageSize;
       }
-      return {Begin, Last - Begin, true};
+      return {Begin, std::min(Last, End) - Begin, true};
     }
     // A range is either validated or not throughout, so the validated pages cut the interval
     if (ValidatedIntervals.Intersect(RWXResult.Interval)) {
@@ -954,8 +961,35 @@ uint64_t InvalidationTracker::HostPageEnd(uint64_t Address) const {
 }
 
 bool InvalidationTracker::CanTrapHostPage(uint64_t HostPage) const {
-  const auto RWX = RWXIntervals.Query(HostPage);
-  return RWX.Enclosed && RWX.Size >= HostPageSize && !ValidatedIntervals.Intersect({HostPage, HostPage + HostPageSize});
+  if (ValidatedIntervals.Intersect({HostPage, HostPage + HostPageSize})) {
+    return false;
+  }
+  for (auto Page = HostPage; Page < HostPage + HostPageSize;) {
+    const auto RWX = RWXIntervals.Query(Page);
+    if (RWX.Enclosed) {
+      Page += RWX.Size;
+      continue;
+    }
+    MEMORY_BASIC_INFORMATION Info;
+    if (NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Page), MemoryBasicInformation, &Info, sizeof(Info), nullptr) ||
+        (Info.State == MEM_COMMIT && ProtIsWritable(Info.Protect))) {
+      return false;
+    }
+    Page = std::min(reinterpret_cast<uint64_t>(Info.BaseAddress) + Info.RegionSize, RWX.Size ? Page + RWX.Size : ~0ULL);
+  }
+  return true;
+}
+
+template<typename Func>
+void InvalidationTracker::ForRWXPartsOfHostPage(uint64_t HostPage, Func&& F) const {
+  for (auto Page = HostPage; Page < HostPage + HostPageSize;) {
+    const auto RWX = RWXIntervals.Query(Page);
+    const auto End = RWX.Size ? std::min<uint64_t>(HostPage + HostPageSize, Page + RWX.Size) : HostPage + HostPageSize;
+    if (RWX.Enclosed) {
+      F(Page, End);
+    }
+    Page = End;
+  }
 }
 
 void InvalidationTracker::TrapHostPagesLocked(uint64_t Address, uint64_t Size) {
@@ -964,15 +998,17 @@ void InvalidationTracker::TrapHostPagesLocked(uint64_t Address, uint64_t Size) {
         std::ranges::any_of(UntrackedWrites, [&](const auto& Write) { return Page < Write.second && Page + HostPageSize > Write.first; })) {
       continue;
     }
-    {
-      std::scoped_lock TrappedLock(TrappedIntervalsLock);
-      TrappedIntervals.Insert({Page, Page + HostPageSize});
-      AnyTrapped.store(true, std::memory_order_relaxed);
-    }
-    void* TmpAddress = reinterpret_cast<void*>(Page);
-    SIZE_T TmpSize = HostPageSize;
-    ULONG TmpProt;
-    NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, GetTrapProt(Page), &TmpProt);
+    ForRWXPartsOfHostPage(Page, [&](uint64_t Begin, uint64_t End) {
+      {
+        std::scoped_lock TrappedLock(TrappedIntervalsLock);
+        TrappedIntervals.Insert({Begin, End});
+        AnyTrapped.store(true, std::memory_order_relaxed);
+      }
+      void* TmpAddress = reinterpret_cast<void*>(Begin);
+      SIZE_T TmpSize = End - Begin;
+      ULONG TmpProt;
+      NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, GetTrapProt(Begin), &TmpProt);
+    });
   }
 }
 
