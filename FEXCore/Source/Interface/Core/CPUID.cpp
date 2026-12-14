@@ -692,11 +692,6 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_07h(uint32_t Leaf) const {
     const uint32_t SUPPORTS_RDPID = SupportsCPUIndexInTPIDRRO;
 #endif
 
-    // Disable Enhanced REP MOVS when TSO is enabled.
-    // vcruntime140 memmove will use `rep movsb` in this case which completely destroys perf in Hades(appId 1145360)
-    // This is due to LRCPC performance on Cortex being abysmal.
-    // Only enable EnhancedREPMOVS if atomic memcpy tso emulation isn't enabled.
-    const uint32_t SupportsEnhancedREPMOVS = CTX->IsMemcpyAtomicTSOEnabled() == false;
     const uint32_t SupportsVPCLMULQDQ = CTX->HostFeatures.SupportsPMULL_128Bit && SupportsAVX();
     const uint32_t SupportsWFXT = CTX->HostFeatures.SupportsWFXT;
 
@@ -718,7 +713,7 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_07h(uint32_t Leaf) const {
               (X87DataPtrExcept << 6) |        // FPU data pointer updated only on exception
               (1 << 7) |                       // SMEP support
               (SupportsAVX() << 8) |           // BMI2
-              (SupportsEnhancedREPMOVS << 9) | // Enhanced REP MOVSB/STOSB
+              (1 << 9) | // Enhanced REP MOVSB/STOSB
               (1 << 10) |                      // INVPCID for system software control of process-context
               (0 << 11) |                      // Restricted transactional memory
               (0 << 12) |                      // Intel resource directory technology Monitoring

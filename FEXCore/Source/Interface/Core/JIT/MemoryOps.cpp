@@ -1423,7 +1423,7 @@ DEF_OP(VStoreVectorElement) {
 
   // Emit a half-barrier if TSO is enabled.
   if (CTX->IsVectorAtomicTSOEnabled()) {
-    dmb(ARMEmitter::BarrierScope::ISH);
+    dmb(ARMEmitter::BarrierScope::ISHST);
   }
 
   if (Is256Bit) {
@@ -1873,11 +1873,31 @@ DEF_OP(StoreMemTSO) {
       }
     }
   } else {
+    const auto Src = GetVReg(Op->Value);
+    const bool FitsGPR = OpSize == IR::OpSize::i32Bit || OpSize == IR::OpSize::i64Bit;
+    if (CTX->IsVectorAtomicTSOEnabled() && CTX->HostFeatures.SupportsTSOImm9 && FitsGPR) {
+      uint64_t Offset = 0;
+      auto Base = MemReg;
+      if (!Op->Offset.IsInvalid() &&
+          (!IsInlineConstant(Op->Offset, &Offset) || static_cast<int64_t>(Offset) < -256 || static_cast<int64_t>(Offset) > 255)) {
+        Base = ApplyMemOperand(OpSize, MemReg, TMP1, Op->Offset, Op->OffsetType, Op->OffsetScale);
+        Offset = 0;
+      }
+      if (OpSize == IR::OpSize::i32Bit) {
+        fmov(ARMEmitter::Size::i32Bit, TMP2.W(), Src.S());
+        nop();
+        stlur(TMP2.W(), Base, Offset);
+      } else {
+        fmov(ARMEmitter::Size::i64Bit, TMP2, Src.D());
+        nop();
+        stlur(TMP2, Base, Offset);
+      }
+      return;
+    }
     if (CTX->IsVectorAtomicTSOEnabled()) {
       // Half-Barrier.
-      dmb(ARMEmitter::BarrierScope::ISH);
+      dmb(ARMEmitter::BarrierScope::ISHST);
     }
-    const auto Src = GetVReg(Op->Value);
     const auto MemSrc = GenerateMemOperand(OpSize, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);
     switch (OpSize) {
     case IR::OpSize::i8Bit: strb(Src, MemSrc); break;
@@ -1899,7 +1919,6 @@ DEF_OP(StoreMemTSO) {
 DEF_OP(MemSet) {
   const auto Op = IROp->C<IR::IROp_MemSet>();
 
-  const bool IsAtomic = CTX->IsMemcpyAtomicTSOEnabled();
   const auto Size = IR::OpSizeToSize(Op->Size);
   const auto MemReg = GetReg(Op->Addr);
   const auto Value = GetZeroableReg(Op->Value);
@@ -1923,6 +1942,10 @@ DEF_OP(MemSet) {
   ARMEmitter::ForwardLabel BackwardImpl {};
   ARMEmitter::ForwardLabel Done {};
 
+  if (CTX->IsMemcpyAtomicTSOEnabled()) {
+    dmb(ARMEmitter::BarrierScope::ISHST);
+  }
+
   mov(TMP1, Length.X());
   if (Op->Prefix.IsInvalid()) {
     mov(TMP2, MemReg.X());
@@ -1943,27 +1966,6 @@ DEF_OP(MemSet) {
     case 4: str<ARMEmitter::IndexType::POST>(Value.W(), TMP2, Size); break;
     case 8: str<ARMEmitter::IndexType::POST>(Value.X(), TMP2, Size); break;
     default: LOGMAN_MSG_A_FMT("Unhandled {} size: {}", __func__, Size); break;
-    }
-  };
-
-  auto MemStoreTSO = [this](auto Value, uint32_t OpSize, int32_t Size) {
-    if (OpSize == 1) {
-      // 8bit load is always aligned to natural alignment
-      stlrb(Value.W(), TMP2);
-    } else {
-      nop();
-      switch (OpSize) {
-      case 2: stlrh(Value.W(), TMP2); break;
-      case 4: stlr(Value.W(), TMP2); break;
-      case 8: stlr(Value.X(), TMP2); break;
-      default: LOGMAN_MSG_A_FMT("Unhandled {} size: {}", __func__, Size); break;
-      }
-    }
-
-    if (Size >= 0) {
-      add(ARMEmitter::Size::i64Bit, TMP2, TMP2, OpSize);
-    } else {
-      sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, OpSize);
     }
   };
 
@@ -2005,105 +2007,99 @@ DEF_OP(MemSet) {
     // Early exit if zero count.
     (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &DoneInternal);
 
-    if (!IsAtomic) {
-      if (CTX->HostFeatures.SupportsMOPS) {
-        const bool Is8Bit = SubRegSize == ARMEmitter::SubRegSize::i8Bit;
+    if (CTX->HostFeatures.SupportsMOPS) {
+      const bool Is8Bit = SubRegSize == ARMEmitter::SubRegSize::i8Bit;
 
-        // We can handle 8-bit memsets and any other size that happens
-        // to be using an inlined zero value (resulting in the use of ZR).
-        //
-        // NOTE:
-        // Strictly speaking, this can also be trivially expanded to handle other sizes
-        // that happen to use any value that could fit inside a byte if the need
-        // arises. This does increase branching and code generation, however, since
-        // we'd still need to emit the fallback in the event a value for a larger size
-        // falls outside the range of a byte instead of only generating the MOPS code.
-        if (Is8Bit || Value == ARMEmitter::Reg::zr) {
-          // If we're performing a non-byte-sized zeroing operation then we need to
-          // scale the counter accordingly. (e.g. a 64-bit memset of size 2 needs to
-          // be turned into an 8-bit memset of size 16)
-          if (!Is8Bit) {
-            lsl(ARMEmitter::Size::i64Bit, TMP1, TMP1, FEXCore::ToUnderlying(SubRegSize));
-          }
-
-          // If backwards, then we need to adjust the starting address because
-          // set{p, m, e} memset forwards, so we need to slide this bad boy
-          // back like: (address - count) + 1.
-          //
-          // This lets us offset the address such that we can treat a backwards
-          // memset as if it were a forwards one.
-          if (IsBackwards) {
-            sub(TMP2, TMP2, TMP1);
-            add(ARMEmitter::Size::i64Bit, TMP2, TMP2, 1);
-          }
-
-          // Unfortunately set operations fiddle with NZCV, so we need to preserve it.
-          mrs(TMP3, ARMEmitter::SystemRegister::NZCV);
-          setp(TMP2, TMP1, Value.X());
-          setm(TMP2, TMP1, Value.X());
-          sete(TMP2, TMP1, Value.X());
-          msr(ARMEmitter::SystemRegister::NZCV, TMP3);
-
-          MakeFinalAddress();
-          (void)Bind(&DoneInternal);
-          return;
+      // We can handle 8-bit memsets and any other size that happens
+      // to be using an inlined zero value (resulting in the use of ZR).
+      //
+      // NOTE:
+      // Strictly speaking, this can also be trivially expanded to handle other sizes
+      // that happen to use any value that could fit inside a byte if the need
+      // arises. This does increase branching and code generation, however, since
+      // we'd still need to emit the fallback in the event a value for a larger size
+      // falls outside the range of a byte instead of only generating the MOPS code.
+      if (Is8Bit || Value == ARMEmitter::Reg::zr) {
+        // If we're performing a non-byte-sized zeroing operation then we need to
+        // scale the counter accordingly. (e.g. a 64-bit memset of size 2 needs to
+        // be turned into an 8-bit memset of size 16)
+        if (!Is8Bit) {
+          lsl(ARMEmitter::Size::i64Bit, TMP1, TMP1, FEXCore::ToUnderlying(SubRegSize));
         }
+
+        // If backwards, then we need to adjust the starting address because
+        // set{p, m, e} memset forwards, so we need to slide this bad boy
+        // back like: (address - count) + 1.
+        //
+        // This lets us offset the address such that we can treat a backwards
+        // memset as if it were a forwards one.
+        if (IsBackwards) {
+          sub(TMP2, TMP2, TMP1);
+          add(ARMEmitter::Size::i64Bit, TMP2, TMP2, 1);
+        }
+
+        // Unfortunately set operations fiddle with NZCV, so we need to preserve it.
+        mrs(TMP3, ARMEmitter::SystemRegister::NZCV);
+        setp(TMP2, TMP1, Value.X());
+        setm(TMP2, TMP1, Value.X());
+        sete(TMP2, TMP1, Value.X());
+        msr(ARMEmitter::SystemRegister::NZCV, TMP3);
+
+        MakeFinalAddress();
+        (void)Bind(&DoneInternal);
+        return;
       }
+    }
 
-      ARMEmitter::ForwardLabel AgainInternal256Exit {};
-      ARMEmitter::BackwardLabel AgainInternal256 {};
-      ARMEmitter::ForwardLabel AgainInternal128Exit {};
-      ARMEmitter::BackwardLabel AgainInternal128 {};
+    ARMEmitter::ForwardLabel AgainInternal256Exit {};
+    ARMEmitter::BackwardLabel AgainInternal256 {};
+    ARMEmitter::ForwardLabel AgainInternal128Exit {};
+    ARMEmitter::BackwardLabel AgainInternal128 {};
 
-      if (IsBackwards) {
-        sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, 32 - Size);
-      }
+    if (IsBackwards) {
+      sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, 32 - Size);
+    }
 
-      // Keep the counter one copy ahead, so that underflow can be used to detect when to fallback
-      // to the copy unit size copy loop for the last chunk.
-      // Do this in two parts, to fallback to the byte by byte loop if size < 32, and to the
-      // single copy loop if size < 64.
-      sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 32 / Size);
-      (void)tbnz(TMP1, 63, &AgainInternal128Exit);
+    // Keep the counter one copy ahead, so that underflow can be used to detect when to fallback
+    // to the copy unit size copy loop for the last chunk.
+    // Do this in two parts, to fallback to the byte by byte loop if size < 32, and to the
+    // single copy loop if size < 64.
+    sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 32 / Size);
+    (void)tbnz(TMP1, 63, &AgainInternal128Exit);
 
-      // Fill VTMP2 with the set pattern
-      dup(SubRegSize, VTMP2.Q(), Value);
+    // Fill VTMP2 with the set pattern
+    dup(SubRegSize, VTMP2.Q(), Value);
 
-      sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 32 / Size);
-      (void)tbnz(TMP1, 63, &AgainInternal256Exit);
+    sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 32 / Size);
+    (void)tbnz(TMP1, 63, &AgainInternal256Exit);
 
-      (void)Bind(&AgainInternal256);
-      stp<ARMEmitter::IndexType::POST>(VTMP2.Q(), VTMP2.Q(), TMP2, 32 * Direction);
-      stp<ARMEmitter::IndexType::POST>(VTMP2.Q(), VTMP2.Q(), TMP2, 32 * Direction);
-      sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 64 / Size);
-      (void)tbz(TMP1, 63, &AgainInternal256);
+    (void)Bind(&AgainInternal256);
+    stp<ARMEmitter::IndexType::POST>(VTMP2.Q(), VTMP2.Q(), TMP2, 32 * Direction);
+    stp<ARMEmitter::IndexType::POST>(VTMP2.Q(), VTMP2.Q(), TMP2, 32 * Direction);
+    sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 64 / Size);
+    (void)tbz(TMP1, 63, &AgainInternal256);
 
-      (void)Bind(&AgainInternal256Exit);
-      add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 64 / Size);
-      (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &DoneInternal);
+    (void)Bind(&AgainInternal256Exit);
+    add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 64 / Size);
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &DoneInternal);
 
-      sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 32 / Size);
-      (void)tbnz(TMP1, 63, &AgainInternal128Exit);
-      (void)Bind(&AgainInternal128);
-      stp<ARMEmitter::IndexType::POST>(VTMP2.Q(), VTMP2.Q(), TMP2, 32 * Direction);
-      sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 32 / Size);
-      (void)tbz(TMP1, 63, &AgainInternal128);
+    sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 32 / Size);
+    (void)tbnz(TMP1, 63, &AgainInternal128Exit);
+    (void)Bind(&AgainInternal128);
+    stp<ARMEmitter::IndexType::POST>(VTMP2.Q(), VTMP2.Q(), TMP2, 32 * Direction);
+    sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 32 / Size);
+    (void)tbz(TMP1, 63, &AgainInternal128);
 
-      (void)Bind(&AgainInternal128Exit);
-      add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 32 / Size);
-      (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &DoneInternal);
+    (void)Bind(&AgainInternal128Exit);
+    add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 32 / Size);
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &DoneInternal);
 
-      if (IsBackwards) {
-        add(ARMEmitter::Size::i64Bit, TMP2, TMP2, 32 - Size);
-      }
+    if (IsBackwards) {
+      add(ARMEmitter::Size::i64Bit, TMP2, TMP2, 32 - Size);
     }
 
     (void)Bind(&AgainInternal);
-    if (IsAtomic) {
-      MemStoreTSO(Value, Size, SizeDirection);
-    } else {
-      MemStore(Value, Size, SizeDirection);
-    }
+    MemStore(Value, Size, SizeDirection);
     sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1);
     (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &AgainInternal);
 
@@ -2134,7 +2130,6 @@ DEF_OP(MemSet) {
 DEF_OP(MemCpy) {
   const auto Op = IROp->C<IR::IROp_MemCpy>();
 
-  const bool IsAtomic = CTX->IsMemcpyAtomicTSOEnabled();
   const auto Size = IR::OpSizeToSize(Op->Size);
   const auto MemRegDest = GetReg(Op->Dest);
   const auto MemRegSrc = GetReg(Op->Src);
@@ -2160,6 +2155,10 @@ DEF_OP(MemCpy) {
 
   ARMEmitter::ForwardLabel BackwardImpl {};
   ARMEmitter::ForwardLabel Done {};
+
+  if (CTX->IsMemcpyAtomicTSOEnabled()) {
+    dmb(ARMEmitter::BarrierScope::ISHST);
+  }
 
   mov(TMP1, Length.X());
   mov(TMP2, MemRegDest.X());
@@ -2198,66 +2197,6 @@ DEF_OP(MemCpy) {
       stp<ARMEmitter::IndexType::POST>(VTMP1.Q(), VTMP2.Q(), TMP2, Size);
       break;
     default: LOGMAN_MSG_A_FMT("Unhandled {} size: {}", __func__, Size); break;
-    }
-  };
-
-  auto MemCpyTSO = [this](uint32_t OpSize, int32_t Size) {
-    if (CTX->HostFeatures.SupportsRCPC) {
-      if (OpSize == 1) {
-        // 8bit load is always aligned to natural alignment
-        ldaprb(TMP4.W(), TMP3);
-        stlrb(TMP4.W(), TMP2);
-      } else {
-        switch (OpSize) {
-        case 2: ldaprh(TMP4.W(), TMP3); break;
-        case 4: ldapr(TMP4.W(), TMP3); break;
-        case 8: ldapr(TMP4, TMP3); break;
-        default: LOGMAN_MSG_A_FMT("Unhandled {} size: {}", __func__, Size); break;
-        }
-
-        // Placeholders for backpatching barriers (one per load/store)
-        nop();
-        nop();
-
-        switch (OpSize) {
-        case 2: stlrh(TMP4.W(), TMP2); break;
-        case 4: stlr(TMP4.W(), TMP2); break;
-        case 8: stlr(TMP4, TMP2); break;
-        default: LOGMAN_MSG_A_FMT("Unhandled {} size: {}", __func__, Size); break;
-        }
-      }
-    } else {
-      if (OpSize == 1) {
-        // 8bit load is always aligned to natural alignment
-        ldarb(TMP4.W(), TMP3);
-        stlrb(TMP4.W(), TMP2);
-      } else {
-        switch (OpSize) {
-        case 2: ldarh(TMP4.W(), TMP3); break;
-        case 4: ldar(TMP4.W(), TMP3); break;
-        case 8: ldar(TMP4, TMP3); break;
-        default: LOGMAN_MSG_A_FMT("Unhandled {} size: {}", __func__, Size); break;
-        }
-
-        // Placeholders for backpatching barriers (one per load/store)
-        nop();
-        nop();
-
-        switch (OpSize) {
-        case 2: stlrh(TMP4.W(), TMP2); break;
-        case 4: stlr(TMP4.W(), TMP2); break;
-        case 8: stlr(TMP4, TMP2); break;
-        default: LOGMAN_MSG_A_FMT("Unhandled {} size: {}", __func__, Size); break;
-        }
-      }
-    }
-
-    if (Size >= 0) {
-      add(ARMEmitter::Size::i64Bit, TMP2, TMP2, OpSize);
-      add(ARMEmitter::Size::i64Bit, TMP3, TMP3, OpSize);
-    } else {
-      sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, OpSize);
-      sub(ARMEmitter::Size::i64Bit, TMP3, TMP3, OpSize);
     }
   };
 
@@ -2303,109 +2242,103 @@ DEF_OP(MemCpy) {
     // Early exit if zero count.
     (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &DoneInternal);
 
-    if (!IsAtomic) {
-      if (CTX->HostFeatures.SupportsMOPS) {
-        // In the event we have an overlap (gross), we need to fall back
-        // to the non-mops copy handler. Since the overlap check needs to
-        // make use of NZCV, we need to save it. This can be avoided with
-        // ARMv9.6+'s FEAT_CMPBR, but alas, we don't have access to that right now.
-        //
-        // NOTE: That we need to temporarily trash TMP1 and restore it after the
-        //       comparison.
-        ARMEmitter::ForwardLabel OverlapCase;
-        mrs(TMP4, ARMEmitter::SystemRegister::NZCV);
-        sub(ARMEmitter::Size::i64Bit, TMP1, TMP2, TMP3);
-        cmp(ARMEmitter::Size::i64Bit, TMP1, Length.X());
-        mov(TMP1, Length.X());
-        (void)bc(ARMEmitter::Condition::CC_LT, &OverlapCase);
+    if (CTX->HostFeatures.SupportsMOPS) {
+      // In the event we have an overlap (gross), we need to fall back
+      // to the non-mops copy handler. Since the overlap check needs to
+      // make use of NZCV, we need to save it. This can be avoided with
+      // ARMv9.6+'s FEAT_CMPBR, but alas, we don't have access to that right now.
+      //
+      // NOTE: That we need to temporarily trash TMP1 and restore it after the
+      //       comparison.
+      ARMEmitter::ForwardLabel OverlapCase;
+      mrs(TMP4, ARMEmitter::SystemRegister::NZCV);
+      sub(ARMEmitter::Size::i64Bit, TMP1, TMP2, TMP3);
+      cmp(ARMEmitter::Size::i64Bit, TMP1, Length.X());
+      mov(TMP1, Length.X());
+      (void)bc(ARMEmitter::Condition::CC_LT, &OverlapCase);
 
-        // If doing something larger than a byte copy, then we need to scale
-        // the counter value accordingly to convert it to bytes.
-        if (Size > 1) {
-          lsl(ARMEmitter::Size::i64Bit, TMP1, TMP1, FEXCore::ilog2(Size));
-        }
-
-        // Adjust addresses so that we treat the backward copy as a forward copy
-        if (IsBackwards) {
-          sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP1);
-          sub(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP1);
-          add(ARMEmitter::Size::i64Bit, TMP2, TMP2, Size);
-          add(ARMEmitter::Size::i64Bit, TMP3, TMP3, Size);
-        }
-
-        // Unfortunately copy operations fiddle with NZCV, so we need to preserve it.
-        cpyfp(TMP2, TMP3, TMP1);
-        cpyfm(TMP2, TMP3, TMP1);
-        cpyfe(TMP2, TMP3, TMP1);
-        msr(ARMEmitter::SystemRegister::NZCV, TMP4);
-
-        (void)b(&DoneInternal);
-
-        // Turns out we overlap and need to fall back. Make sure to restore NZCV.
-        (void)Bind(&OverlapCase);
-        msr(ARMEmitter::SystemRegister::NZCV, TMP4);
+      // If doing something larger than a byte copy, then we need to scale
+      // the counter value accordingly to convert it to bytes.
+      if (Size > 1) {
+        lsl(ARMEmitter::Size::i64Bit, TMP1, TMP1, FEXCore::ilog2(Size));
       }
 
-      ARMEmitter::ForwardLabel AbsPos {};
-      ARMEmitter::ForwardLabel AgainInternal256Exit {};
-      ARMEmitter::ForwardLabel AgainInternal128Exit {};
-      ARMEmitter::BackwardLabel AgainInternal128 {};
-      ARMEmitter::BackwardLabel AgainInternal256 {};
-
-      sub(ARMEmitter::Size::i64Bit, TMP4, TMP2, TMP3);
-      (void)tbz(TMP4, 63, &AbsPos);
-      neg(ARMEmitter::Size::i64Bit, TMP4, TMP4);
-      (void)Bind(&AbsPos);
-      sub(ARMEmitter::Size::i64Bit, TMP4, TMP4, 32);
-      (void)tbnz(TMP4, 63, &AgainInternal);
-
+      // Adjust addresses so that we treat the backward copy as a forward copy
       if (IsBackwards) {
-        sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, 32 - Size);
-        sub(ARMEmitter::Size::i64Bit, TMP3, TMP3, 32 - Size);
+        sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP1);
+        sub(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP1);
+        add(ARMEmitter::Size::i64Bit, TMP2, TMP2, Size);
+        add(ARMEmitter::Size::i64Bit, TMP3, TMP3, Size);
       }
 
-      // Keep the counter one copy ahead, so that underflow can be used to detect when to fallback
-      // to the copy unit size copy loop for the last chunk.
-      // Do this in two parts, to fallback to the byte by byte loop if size < 32, and to the
-      // single copy loop if size < 64.
-      sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 32 / Size);
-      (void)tbnz(TMP1, 63, &AgainInternal128Exit);
-      sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 32 / Size);
-      (void)tbnz(TMP1, 63, &AgainInternal256Exit);
+      // Unfortunately copy operations fiddle with NZCV, so we need to preserve it.
+      cpyfp(TMP2, TMP3, TMP1);
+      cpyfm(TMP2, TMP3, TMP1);
+      cpyfe(TMP2, TMP3, TMP1);
+      msr(ARMEmitter::SystemRegister::NZCV, TMP4);
 
-      (void)Bind(&AgainInternal256);
-      MemCpy(32, 32 * Direction);
-      MemCpy(32, 32 * Direction);
-      sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 64 / Size);
-      (void)tbz(TMP1, 63, &AgainInternal256);
+      (void)b(&DoneInternal);
 
-      (void)Bind(&AgainInternal256Exit);
-      add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 64 / Size);
-      (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &DoneInternal);
+      // Turns out we overlap and need to fall back. Make sure to restore NZCV.
+      (void)Bind(&OverlapCase);
+      msr(ARMEmitter::SystemRegister::NZCV, TMP4);
+    }
 
-      sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 32 / Size);
-      (void)tbnz(TMP1, 63, &AgainInternal128Exit);
-      (void)Bind(&AgainInternal128);
-      MemCpy(32, 32 * Direction);
-      sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 32 / Size);
-      (void)tbz(TMP1, 63, &AgainInternal128);
+    ARMEmitter::ForwardLabel AbsPos {};
+    ARMEmitter::ForwardLabel AgainInternal256Exit {};
+    ARMEmitter::ForwardLabel AgainInternal128Exit {};
+    ARMEmitter::BackwardLabel AgainInternal128 {};
+    ARMEmitter::BackwardLabel AgainInternal256 {};
 
-      (void)Bind(&AgainInternal128Exit);
-      add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 32 / Size);
-      (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &DoneInternal);
+    sub(ARMEmitter::Size::i64Bit, TMP4, TMP2, TMP3);
+    (void)tbz(TMP4, 63, &AbsPos);
+    neg(ARMEmitter::Size::i64Bit, TMP4, TMP4);
+    (void)Bind(&AbsPos);
+    sub(ARMEmitter::Size::i64Bit, TMP4, TMP4, 32);
+    (void)tbnz(TMP4, 63, &AgainInternal);
 
-      if (IsBackwards) {
-        add(ARMEmitter::Size::i64Bit, TMP2, TMP2, 32 - Size);
-        add(ARMEmitter::Size::i64Bit, TMP3, TMP3, 32 - Size);
-      }
+    if (IsBackwards) {
+      sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, 32 - Size);
+      sub(ARMEmitter::Size::i64Bit, TMP3, TMP3, 32 - Size);
+    }
+
+    // Keep the counter one copy ahead, so that underflow can be used to detect when to fallback
+    // to the copy unit size copy loop for the last chunk.
+    // Do this in two parts, to fallback to the byte by byte loop if size < 32, and to the
+    // single copy loop if size < 64.
+    sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 32 / Size);
+    (void)tbnz(TMP1, 63, &AgainInternal128Exit);
+    sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 32 / Size);
+    (void)tbnz(TMP1, 63, &AgainInternal256Exit);
+
+    (void)Bind(&AgainInternal256);
+    MemCpy(32, 32 * Direction);
+    MemCpy(32, 32 * Direction);
+    sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 64 / Size);
+    (void)tbz(TMP1, 63, &AgainInternal256);
+
+    (void)Bind(&AgainInternal256Exit);
+    add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 64 / Size);
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &DoneInternal);
+
+    sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 32 / Size);
+    (void)tbnz(TMP1, 63, &AgainInternal128Exit);
+    (void)Bind(&AgainInternal128);
+    MemCpy(32, 32 * Direction);
+    sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 32 / Size);
+    (void)tbz(TMP1, 63, &AgainInternal128);
+
+    (void)Bind(&AgainInternal128Exit);
+    add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 32 / Size);
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &DoneInternal);
+
+    if (IsBackwards) {
+      add(ARMEmitter::Size::i64Bit, TMP2, TMP2, 32 - Size);
+      add(ARMEmitter::Size::i64Bit, TMP3, TMP3, 32 - Size);
     }
 
     (void)Bind(&AgainInternal);
-    if (IsAtomic) {
-      MemCpyTSO(Size, SizeDirection);
-    } else {
-      MemCpy(Size, SizeDirection);
-    }
+    MemCpy(Size, SizeDirection);
     sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1);
     (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &AgainInternal);
 
@@ -2433,6 +2366,10 @@ DEF_OP(MemCpy) {
     }
     (void)Bind(&Done);
     // Destination already set to the final pointer.
+  }
+
+  if (CTX->IsMemcpyAtomicTSOEnabled()) {
+    dmb(ARMEmitter::BarrierScope::ISHLD);
   }
 }
 
