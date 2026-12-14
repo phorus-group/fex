@@ -1638,8 +1638,6 @@ void Decoder::PruneInlinedBranchDataMasks() {
 void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
   // counter-intuitively, the masks are also needed for lookup on anon prefix decodes, not just stores
   bool WantsDataMasks = CTX->DiskCache.IsReadingDiskCache() || CTX->DiskCache.IsWritingDiskCache();
-  // For DiskCache::Store, see CodeMatchesDecoded
-  const bool KeepsAllInsts = CTX->DiskCache.IsWritingDiskCache();
 
   while (!FinalInstruction && (Paused || !BlocksToDecode.empty())) {
     bool Pausing = false;
@@ -1888,6 +1886,29 @@ bool Decoder::CodeMatchesDecoded(uint64_t Address, std::span<const uint8_t> Code
   });
 }
 
+bool Decoder::CopyDecodedCode(uint64_t Address, std::span<uint8_t> Code) {
+  if (!FetchedInstsSorted) {
+    std::ranges::sort(FetchedInsts, {}, &FetchedInst::Address);
+    FetchedInstsSorted = true;
+  }
+  while (!Code.empty()) {
+    const auto Insts = std::ranges::equal_range(FetchedInsts, Address, {}, &FetchedInst::Address);
+    if (Insts.empty()) {
+      return false;
+    }
+    const auto& First = Insts.front();
+    if (!First.Size || First.Size > Code.size() || !std::ranges::all_of(Insts, [&](const FetchedInst& Inst) {
+          return Inst.Size == First.Size && std::memcmp(Inst.Bytes.data(), First.Bytes.data(), First.Size) == 0;
+        })) {
+      return false;
+    }
+    std::copy_n(First.Bytes.begin(), First.Size, Code.begin());
+    Address += First.Size;
+    Code = Code.subspan(First.Size);
+  }
+  return true;
+}
+
 bool Decoder::InstMatchesDecoded(uint64_t Address, std::span<const uint8_t> Code) {
   // The IR of a large block checks many instructions, so they are looked up by address
   if (!FetchedInstsSorted) {
@@ -1952,6 +1973,8 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   BlockInfo.InWritableRange = false;
   BlockInfo.InValidatedRange = false;
   FetchedInsts.clear();
+  // For DiskCache::Store, see CodeMatchesDecoded
+  KeepsAllInsts = CTX->DiskCache.IsWritingDiskCache();
   // A compile copies the guest's bytes again
   InstBytesStart = nullptr;
 

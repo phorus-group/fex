@@ -1154,9 +1154,14 @@ void ContextImpl::StoreReusableBlock(FEXCore::Core::InternalThreadState* Thread,
     End = std::max(End, SubBlock.Entry + SubBlock.Size);
   }
 
-  fextl::vector<uint8_t> Code;
-  if (Begin >= End || !CopyGuestCode(Code, Begin, End - Begin) || !Thread->FrontendDecoder->CodeMatchesDecoded(Begin, Code)) {
+  if (Begin >= End) {
     return;
+  }
+  fextl::vector<uint8_t> Code(End - Begin);
+  for (auto [Address, Size] : Block->GuestRanges) {
+    if (!Thread->FrontendDecoder->CopyDecodedCode(Address, std::span {Code}.subspan(Address - Begin, Size))) {
+      return;
+    }
   }
   Block->GuestBegin = Begin;
   Block->GuestSize = End - Begin;
@@ -1246,6 +1251,10 @@ ContextImpl::TryCompileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_
   Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst);
 
   std::optional<ExecutableFileSectionInfo> Region = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
+  const bool MayReuseLater = !MaxInst && !(Region && Region->FileStartVA) && CanReuseBlocks(Thread);
+  if (MayReuseLater) {
+    Thread->FrontendDecoder->KeepAllInstructions();
+  }
   std::optional<DiskCache::CodeHitData> Hit;
   std::optional<uint64_t> DiskCacheGuestCodeKey;
   {
@@ -1413,7 +1422,7 @@ ContextImpl::TryCompileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_
   for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
     Thread->LookupCache->AddBlockMapping(Thread, GuestAddr, CodePages, HostAddr);
   }
-  if (!MaxInst && NeedsAddGuestCodeRanges && !HasConstantCodeCheck && !(Region && Region->FileStartVA) && CanReuseBlocks(Thread)) {
+  if (MayReuseLater && NeedsAddGuestCodeRanges && !HasConstantCodeCheck) {
     StoreReusableBlock(Thread, CompiledCode);
   }
 

@@ -105,8 +105,14 @@ public:
   bool WritableCodeUnchanged() const;
 
   // Whether Code, a copy of the guest's memory at Address, holds every decoded instruction that lies in it as the
-  // decoder read it. The decoder keeps all instructions for this only while the disk cache is written.
+  // decoder read it. The decoder keeps all instructions for this only while the disk cache is written, or when asked to.
   bool CodeMatchesDecoded(uint64_t Address, std::span<const uint8_t> Code) const;
+
+  bool CopyDecodedCode(uint64_t Address, std::span<uint8_t> Code);
+
+  void KeepAllInstructions() {
+    KeepsAllInsts = true;
+  }
 
   // Whether Code, a copy of the guest's memory at Address, holds what the decoder read of each instruction it decoded
   // at Address. An instruction it didn't keep, see FetchedInst, lies in a range the guest can't write to.
@@ -239,6 +245,7 @@ private:
   fextl::vector<FetchedInst> FetchedInsts;
   // Whether FetchedInsts is sorted by Address, see InstMatchesDecoded
   bool FetchedInstsSorted {};
+  bool KeepsAllInsts {};
 
   // This is for multiblock data tracking
   uint64_t EntryPoint {};
