@@ -425,7 +425,13 @@ void OpDispatchBuilder::POPOp(OpcodeArgs) {
   const auto Size = OpSizeFromSrc(Op);
 
   if (Op->Dest.IsGPR()) {
-    Ref Value = Pop(Size);
+    if (StackState.Contains(X86State::REG_RSP, 0, IR::OpSizeToSize(Size))) {
+      StoreResultGPR(Op, Pop(Size));
+      return;
+    }
+    Ref OldSP = LoadGPRRegister(X86State::REG_RSP);
+    Ref Value = _LoadMemGPRAutoTSO(Size, OldSP, Size);
+    StoreGPRRegister(X86State::REG_RSP, Add(GetGPROpSize(), OldSP, IR::OpSizeToSize(Size)));
     StoreResultGPR(Op, Value);
     return;
   }
@@ -437,7 +443,7 @@ void OpDispatchBuilder::POPOp(OpcodeArgs) {
   const auto SizeInt = IR::OpSizeToSize(Size);
 
   Ref OldSP = LoadGPRRegister(X86State::REG_RSP);
-  Ref Value = _LoadMemGPR(Size, OldSP, Size);
+  Ref Value = _LoadMemGPRAutoTSO(Size, OldSP, Size);
 
   // An address based on RSP is computed with the incremented RSP. Fold the
   // increment into the displacement rather than computing the new RSP ahead
@@ -4182,6 +4188,14 @@ void OpDispatchBuilder::CreateJumpBlocks(const fextl::vector<FEXCore::Frontend::
   }
 }
 
+void OpDispatchBuilder::SetPrivateFrame(uint64_t BlockEntry, const Frontend::PrivateStack& State) {
+  auto Op = GetOpHeader(WrapNode(JumpTargets.find(BlockEntry)->second.BlockEntry))->CW<IR::IROp_CodeBlock>();
+  Op->PrivateFrame = true;
+  Op->KnowsStack = State.KnowsStack();
+  Op->KnowsFrame = State.KnowsFrame();
+  Op->FrameToStack = State.FrameToStack();
+}
+
 void OpDispatchBuilder::BeginFunction(uint64_t RIP, const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>* Blocks,
                                       uint32_t NumInstructions, bool _Is64BitMode, bool MonoBackpatcherBlock) {
   Entry = RIP;
@@ -4576,6 +4590,17 @@ uint64_t OpDispatchBuilder::CalcAddress(const X86Tables::DecodedOp& Op, const X8
   return AppendSegment(Ptr, Op->Flags);
 };
 
+bool OpDispatchBuilder::IsPrivateStack(const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand) const {
+  const auto Size = std::max(IR::OpSizeToSize(OpSizeFromSrc(Op)), IR::OpSizeToSize(OpSizeFromDst(Op)));
+  if (Operand.IsGPRIndirect()) {
+    return StackState.Contains(Operand.Data.GPRIndirect.GPR, static_cast<int32_t>(Operand.Data.GPRIndirect.Displacement), Size);
+  }
+  if (Operand.IsSIB() && Operand.Data.SIB.Index == X86State::REG_INVALID) {
+    return StackState.Contains(Operand.Data.SIB.Base, static_cast<int32_t>(Operand.Data.SIB.Offset), Size);
+  }
+  return false;
+}
+
 AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand,
                                              MemoryAccessType AccessType, bool IsLoad) {
   const auto GPRSize = GetGPROpSize();
@@ -4612,7 +4637,6 @@ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, con
         A.Offset = static_cast<int32_t>(Operand.Data.GPRIndirect.Displacement);
       }
     }
-    A.NonTSO |= IsNonTSOReg(AccessType, Operand.Data.GPRIndirect.GPR);
   } else if (Operand.IsRIPRelative() || Operand.IsRIPRelativeRelocation()) {
     if (Is64BitMode) {
       if (Operand.IsRIPRelative() && Operand.Data.RIPLiteral.PatchableDisp) {
@@ -4669,7 +4693,6 @@ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, con
       A.Offset = static_cast<int32_t>(Operand.Data.SIB.Offset);
     }
 
-    A.NonTSO |= IsNonTSOReg(AccessType, Operand.Data.SIB.Base) || IsNonTSOReg(AccessType, Operand.Data.SIB.Index);
   } else if (Operand.IsLiteralRelocation()) {
     A.Base = _EntrypointOffset(GPRSize, Operand.Data.LiteralRelocation.EntrypointOffset);
   } else if (Operand.IsLiteralPatchable()) {
@@ -4678,6 +4701,8 @@ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, con
   } else {
     LOGMAN_MSG_A_FMT("Unknown Src Type: {}\n", Operand.Type);
   }
+
+  A.NonTSO |= AccessType == MemoryAccessType::DEFAULT && !A.Segment && A.AddrSize == GPRSize && IsPrivateStack(Op, Operand);
 
   return A;
 }

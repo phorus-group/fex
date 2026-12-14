@@ -763,8 +763,16 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
     }
 #endif
 
+    const auto StackStates = Frontend::PrivateStack::FindBlockStates(*BlockInfo, GuestRIP);
+    for (size_t j = 0; j < CodeBlocks.size(); ++j) {
+      if (StackStates[j].KnownAfterCall() && CodeBlocks[j].IsEntryPoint && CodeBlocks[j].Entry != GuestRIP) {
+        Thread->OpDispatcher->SetPrivateFrame(CodeBlocks[j].Entry, StackStates[j]);
+      }
+    }
+
     for (size_t j = 0; j < CodeBlocks.size(); ++j) {
       const auto& Block = CodeBlocks[j];
+      auto StackState = StackStates[j];
 
       // Dispatch failures and invalid instructions terminate only the decoded
       // block that contains them. Other block targets in the same multiblock
@@ -905,6 +913,8 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
           }
 
           Thread->OpDispatcher->SetForceTSO(ForceTSO);
+          Thread->OpDispatcher->SetPrivateStack(StackState);
+          StackState.Step(*DecodedInfo, BlockInfo->Is64BitMode);
           Thread->OpDispatcher->SetFollowingInstructions(DecodedInfo + 1, InstsInBlock - i - 1);
           std::invoke(Fn, Thread->OpDispatcher, DecodedInfo);
           if (Thread->OpDispatcher->HadDecodeFailure()) {

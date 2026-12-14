@@ -43,6 +43,42 @@ DEF_OP(CallbackReturn) {
   ret();
 }
 
+void Arm64JITCore::EmitPrivateFrameStore(const IR::OrderedNodeWrapper& CallReturnBlock) {
+  const auto Block = IR->GetOp<IR::IROp_CodeBlock>(CallReturnBlock);
+  if (Block->PrivateFrame) {
+    add(ARMEmitter::Size::i64Bit, TMP1, REG_CALLRET_SP, FEXCore::Core::InternalThreadState::CALLRET_FRAME_OFFSET);
+    stur(StaticRegisters[Block->KnowsStack ? X86State::REG_RSP : X86State::REG_RBP].X(), TMP1, -0x10);
+  }
+}
+
+void Arm64JITCore::EmitPrivateFrameCheck(uint64_t RIP, const IR::IROp_CodeBlock& Block) {
+  const auto Frame = StaticRegisters[X86State::REG_RBP];
+  const auto Stack = StaticRegisters[X86State::REG_RSP];
+  ARMEmitter::ForwardLabel l_SameFrame;
+
+  add(ARMEmitter::Size::i64Bit, TMP1, REG_CALLRET_SP, FEXCore::Core::InternalThreadState::CALLRET_FRAME_OFFSET);
+  ldur(TMP1, TMP1, -0x10);
+  if (Block.KnowsStack) {
+    add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 8);
+    sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, Stack);
+    if (Block.KnowsFrame) {
+      LoadConstant(ARMEmitter::Size::i64Bit, TMP2, static_cast<int64_t>(Block.FrameToStack));
+      add(ARMEmitter::Size::i64Bit, TMP2, TMP2, Stack);
+      sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, Frame);
+      orr(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2);
+    }
+  } else {
+    sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, Frame);
+  }
+  (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &l_SameFrame);
+
+  InsertGuestRIPMove(TMP1, RIP);
+  str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
+  ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
+  br(TMP2);
+  (void)Bind(&l_SameFrame);
+}
+
 DEF_OP(ExitFunction) {
   auto Op = IROp->C<IR::IROp_ExitFunction>();
 
@@ -168,6 +204,7 @@ DEF_OP(ExitFunction) {
       if (Op->Hint == IR::BranchHint::Call) {
         if (!Op->CallReturnBlock.IsInvalid()) {
           auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
+          EmitPrivateFrameStore(Op->CallReturnBlock);
           PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
           (void)adr(TMP1, &l_CallReturn);
           stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
@@ -223,6 +260,7 @@ DEF_OP(ExitFunction) {
       ARMEmitter::ForwardLabel l_CallReturn;
       if (!Op->CallReturnBlock.IsInvalid()) {
         auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
+        EmitPrivateFrameStore(Op->CallReturnBlock);
         PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
         (void)adr(TMP1, &l_CallReturn);
         stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);

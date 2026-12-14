@@ -273,4 +273,42 @@ private:
 
   const DecodeStream AdjustAddrForSpecialRegion(const uint8_t* _InstStream, uint64_t EntryPoint, uint64_t RIP);
 };
+class PrivateStack final {
+public:
+  static PrivateStack AtEntry() {
+    PrivateStack State {};
+    State.Exposed = false;
+    State.StackDepth = 0;
+    return State;
+  }
+
+  static fextl::vector<PrivateStack> FindBlockStates(const Decoder::DecodedBlockInformation& Info, uint64_t GuestRIP);
+
+  void Step(const X86Tables::DecodedInst& Inst, bool Is64BitMode);
+  bool Contains(uint8_t BaseReg, int64_t Displacement, uint64_t Size) const;
+  bool KnownAfterCall() const {
+    return !Exposed && (FrameDepth || StackDepth.value_or(0) > 0);
+  }
+  bool KnowsStack() const {
+    return StackDepth.has_value();
+  }
+  bool KnowsFrame() const {
+    return FrameDepth.has_value();
+  }
+  int64_t FrameToStack() const {
+    return StackDepth && FrameDepth ? *StackDepth - *FrameDepth : 0;
+  }
+
+private:
+  bool Merge(const PrivateStack& Other);
+  void Expose() {
+    *this = {};
+  }
+
+  bool Exposed {true};
+  std::optional<int64_t> StackDepth {};
+  std::optional<int64_t> FrameDepth {};
+  uint32_t AddressCopies {};
+};
+
 } // namespace FEXCore::Frontend

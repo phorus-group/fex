@@ -167,7 +167,7 @@ void ThreadManager::SetThreadName(const char* name) {
   pthread_setname_np(pthread_self(), name);
 }
 
-constexpr size_t CALLRET_STACK_ALLOC_SIZE = FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + 2 * FEXCore::Utils::FEX_PAGE_SIZE;
+constexpr size_t CALLRET_STACK_ALLOC_SIZE = FEXCore::Core::InternalThreadState::CALLRET_ALLOC_SIZE;
 
 FEX::HLE::ThreadStateObject*
 ThreadManager::CreateThread(const FEXCore::Core::CPUState* NewThreadState, uint64_t ParentTID, FEX::HLE::ThreadStateObject* InheritThread) {
@@ -192,8 +192,10 @@ ThreadManager::CreateThread(const FEXCore::Core::CPUState* NewThreadState, uint6
   FEXCore::Allocator::VirtualTHPControl(reinterpret_cast<void*>(AllocBase), CALLRET_STACK_ALLOC_SIZE, FEXCore::Allocator::THPControl::Disable);
 
   // Set the base used for invalidation to the start past the guard pages
-  ThreadStateObject->Thread->CallRetStackBase = reinterpret_cast<void*>(AllocBase + FEXCore::Utils::FEX_PAGE_SIZE);
+  ThreadStateObject->Thread->CallRetStackBase = reinterpret_cast<void*>(AllocBase + FEXCore::Core::InternalThreadState::CALLRET_GUARD_SIZE);
   ::mprotect(ThreadStateObject->Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE, PROT_READ | PROT_WRITE);
+  ::mprotect(reinterpret_cast<void*>(AllocBase + FEXCore::Core::InternalThreadState::CALLRET_FRAME_OFFSET),
+             FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + FEXCore::Core::InternalThreadState::CALLRET_GUARD_SIZE, PROT_READ | PROT_WRITE);
   Frame->State.callret_sp = ThreadStateObject->GetCallRetStackInfo().DefaultLocation;
 
   ThreadStateObject->Thread->FrontendPtr = ThreadStateObject;

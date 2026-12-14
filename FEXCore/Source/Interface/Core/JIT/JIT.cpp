@@ -1000,8 +1000,12 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
         PendingCallReturnTargetLabel = nullptr;
 
         BindOrRestart(&IsReturnTarget->second);
-        CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
         DebugData->GuestOpcodes.push_back({BlockIROp->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
+        if (BlockIROp->PrivateFrame) {
+          EmitPrivateFrameCheck(BlockStartRIP, *BlockIROp);
+        } else {
+          CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
+        }
 
         EmitEntryPoint(JITCodeHeaderLabel, CheckTF);
       }

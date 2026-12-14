@@ -369,6 +369,12 @@ public:
     WriteBackVectorCacheEachInst = WriteBack;
   }
 
+  bool IsPrivateStack(const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand) const;
+  void SetPrivateFrame(uint64_t BlockEntry, const Frontend::PrivateStack& State);
+  void SetPrivateStack(const Frontend::PrivateStack& State) {
+    StackState = State;
+  }
+
   void BeginFunction(uint64_t RIP, const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>* Blocks, uint32_t NumInstructions,
                      bool Is64BitMode, bool MonoBackpatcherBlock);
   void Finalize();
@@ -2729,6 +2735,8 @@ private:
   IROp_IRHeader* CurrentHeader {};
 
   [[nodiscard]]
+  Frontend::PrivateStack StackState {};
+
   bool IsTSOEnabled(RegClass Class) const {
     if (ForceTSO == ForceTSOMode::ForceEnabled) {
       return true;

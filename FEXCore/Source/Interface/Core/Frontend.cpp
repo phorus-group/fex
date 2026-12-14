@@ -1959,4 +1959,348 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   FinalInstruction = false;
 }
 
+namespace {
+  using namespace X86Tables;
+
+  constexpr uint8_t RSP = X86State::REG_RSP;
+  constexpr uint8_t RBP = X86State::REG_RBP;
+  constexpr int64_t MaxPrivateStack = 1024 * 1024;
+
+  bool IsReg(const DecodedOperand& Operand, uint8_t Reg) {
+    return Operand.IsGPR() && Operand.Data.GPR.GPR == Reg;
+  }
+
+  bool IsImmediate(const DecodedOperand& Operand) {
+    return Operand.IsLiteral() || Operand.IsLiteralPatchable();
+  }
+
+  bool AddressUses(const DecodedOperand& Operand, uint8_t Reg) {
+    return ((Operand.IsGPRIndirect() || Operand.IsGPRIndirectRelocation()) && Operand.Data.GPRIndirect.GPR == Reg) ||
+           ((Operand.IsSIB() || Operand.IsSIBRelocation()) && (Operand.Data.SIB.Base == Reg || Operand.Data.SIB.Index == Reg));
+  }
+
+  std::optional<int64_t> PlainDisplacement(const DecodedOperand& Operand, uint8_t Base) {
+    if (Operand.IsGPRIndirect() && Operand.Data.GPRIndirect.GPR == Base) {
+      return static_cast<int32_t>(Operand.Data.GPRIndirect.Displacement);
+    }
+    if (Operand.IsSIB() && Operand.Data.SIB.Base == Base && Operand.Data.SIB.Index == X86State::REG_INVALID) {
+      return static_cast<int32_t>(Operand.Data.SIB.Offset);
+    }
+    return std::nullopt;
+  }
+
+  template<size_t N>
+  std::optional<size_t> IndexIn(const std::array<X86InstInfo, N>& Table, const X86InstInfo* Info) {
+    if (std::greater_equal<> {}(Info, Table.data()) && std::less<> {}(Info, Table.data() + N)) {
+      return Info - Table.data();
+    }
+    return std::nullopt;
+  }
+
+  std::optional<int64_t> Plus(std::optional<int64_t> Depth, int64_t Offset) {
+    return Depth ? std::optional {*Depth + Offset} : std::nullopt;
+  }
+} // namespace
+
+bool PrivateStack::Contains(uint8_t BaseReg, int64_t Displacement, uint64_t Size) const {
+  if (Exposed || (BaseReg != RSP && BaseReg != RBP)) {
+    return false;
+  }
+  const auto Depth = BaseReg == RSP ? StackDepth : FrameDepth;
+  return Depth && Displacement + static_cast<int64_t>(Size) <= *Depth && *Depth - Displacement <= MaxPrivateStack;
+}
+
+bool PrivateStack::Merge(const PrivateStack& Other) {
+  const auto Before = *this;
+  if (Other.Exposed || FrameDepth != Other.FrameDepth) {
+    Expose();
+  } else if (!Exposed) {
+    if (StackDepth != Other.StackDepth) {
+      StackDepth.reset();
+    }
+    AddressCopies |= Other.AddressCopies;
+  }
+  return Before.Exposed != Exposed || Before.StackDepth != StackDepth || Before.AddressCopies != AddressCopies;
+}
+
+void PrivateStack::Step(const DecodedInst& Inst, bool Is64BitMode) {
+  if (Exposed) {
+    return;
+  }
+
+  const int64_t Word = Is64BitMode ? 8 : 4;
+  const bool FullDst = DecodeFlags::GetSizeDstFlags(Inst.Flags) == (Is64BitMode ? DecodeFlags::SIZE_64BIT : DecodeFlags::SIZE_32BIT);
+  const bool FullAddress = !(Inst.Flags & DecodeFlags::FLAG_ADDRESS_SIZE);
+  const auto& Src = Inst.Src[0];
+  const auto Primary = IndexIn(BaseOps, Inst.TableInfo);
+  const auto PrimaryGroup = IndexIn(PrimaryInstGroupOps, Inst.TableInfo);
+  const auto Secondary = IndexIn(SecondBaseOps, Inst.TableInfo);
+  const auto Group = PrimaryGroup ? std::optional {(*PrimaryGroup >> 6) + TYPE_GROUP_1} : std::nullopt;
+  const size_t GroupOp = PrimaryGroup ? *PrimaryGroup & 7 : 0;
+  const bool RegIsOpcode = PrimaryGroup || IndexIn(SecondInstGroupOps, Inst.TableInfo) || IndexIn(VEXTableGroupOps, Inst.TableInfo) ||
+                           IndexIn(VEXTableGroupOps_AVX128, Inst.TableInfo);
+  const bool ModDst = Inst.TableInfo->Flags & InstFlags::FLAGS_SF_MOD_DST;
+
+  const auto HasAddress = [&](uint8_t Reg) {
+    return Reg == RSP || (Reg == RBP && FrameDepth) || (Reg < 16 && (AddressCopies >> Reg & 1));
+  };
+  const auto Sources = std::span(Inst.Src).subspan(RegIsOpcode && ModDst ? 1 : 0);
+  const bool ReadsAddress =
+    std::ranges::any_of(Sources, [&](const auto& Operand) { return Operand.IsGPR() && HasAddress(Operand.Data.GPR.GPR); });
+  const bool HasDst = !RegIsOpcode || ModDst;
+  const bool DstIsReg = HasDst && Inst.Dest.IsGPR();
+  const uint8_t Dst = DstIsReg ? Inst.Dest.Data.GPR.GPR : X86State::REG_INVALID;
+  const bool DstIsMemory = HasDst && !Inst.Dest.IsGPR() && !Inst.Dest.IsNone();
+
+  const auto Push = [&](int64_t Bytes) {
+    if (!FullDst || ReadsAddress || (Inst.Dest.IsGPR() && HasAddress(Inst.Dest.Data.GPR.GPR))) {
+      Expose();
+    } else {
+      StackDepth = Plus(StackDepth, Bytes);
+    }
+  };
+  const auto Call = [&] {
+    if (AddressCopies || ReadsAddress) {
+      Expose();
+    } else if (!Is64BitMode) {
+      StackDepth.reset();
+    }
+  };
+  const auto Write = [&](bool Address, bool KeepsOld) {
+    if (DstIsMemory && Address) {
+      return Expose();
+    }
+    if (!DstIsReg || Dst >= 16) {
+      return Address && DstIsReg ? Expose() : void();
+    }
+    if (Dst == RSP) {
+      return Expose();
+    }
+    const bool HasOld = KeepsOld && HasAddress(Dst);
+    if (Dst == RBP) {
+      if (Address || HasOld) {
+        return Expose();
+      }
+      FrameDepth.reset();
+      return;
+    }
+    AddressCopies &= ~(1U << Dst);
+    AddressCopies |= (Address || HasOld ? 1U : 0U) << Dst;
+  };
+
+  if (Group) {
+    const auto Immediate = std::ranges::find_if(Inst.Src, IsImmediate);
+    const bool HasImmediate = Immediate != std::end(Inst.Src);
+    switch (*Group) {
+    case TYPE_GROUP_1:
+      if (GroupOp == 7) {
+        return;
+      }
+      if (Dst == RSP && FullDst && HasImmediate && (GroupOp == 0 || GroupOp == 5)) {
+        const int64_t Value = Is64BitMode ? static_cast<int64_t>(Immediate->Literal()) : static_cast<int32_t>(Immediate->Literal());
+        StackDepth = Plus(StackDepth, GroupOp == 5 ? Value : -Value);
+        return;
+      }
+      if (Dst == RSP && FullDst && HasImmediate && GroupOp == 4) {
+        StackDepth.reset();
+        return;
+      }
+      return Write(false, true);
+    case TYPE_GROUP_2: return Write(ReadsAddress, true);
+    case TYPE_GROUP_11: return Write(false, !FullDst);
+    case TYPE_GROUP_3:
+      if (GroupOp <= 1) {
+        return;
+      }
+      if (GroupOp <= 3) {
+        return Write(false, true);
+      }
+      break;
+    case TYPE_GROUP_4:
+    case TYPE_GROUP_5:
+      if (GroupOp <= 1) {
+        return Write(false, true);
+      }
+      if (GroupOp == 2) {
+        return Call();
+      }
+      if (GroupOp == 4) {
+        return;
+      }
+      if (GroupOp == 6) {
+        return Push(Word);
+      }
+      break;
+    default: break;
+    }
+  } else if (Primary) {
+    const auto Op = *Primary;
+    if (Op < 0x40 && (Op & 7) <= 5) {
+      if ((Op & 0x38) == 0x38) {
+        return;
+      }
+      const bool Clears = ((Op & 0x38) == 0x30 || (Op & 0x38) == 0x28) && DstIsReg && Src.IsGPR() && Src.Data.GPR == Inst.Dest.Data.GPR;
+      return Write(ReadsAddress && !Clears, !Clears);
+    }
+    if ((Op >= 0x50 && Op <= 0x57) || Op == 0x68 || Op == 0x6A || Op == 0x9C) {
+      return Push(Word);
+    }
+    if ((Op >= 0x58 && Op <= 0x5F) || Op == 0x9D) {
+      if (!FullDst) {
+        return Expose();
+      }
+      StackDepth = Plus(StackDepth, -Word);
+      return Write(false, false);
+    }
+    if ((Op >= 0x70 && Op <= 0x7F) || Op == 0x84 || Op == 0x85 || Op == 0x90 || Op == 0x98 || Op == 0x99 || Op == 0xA8 || Op == 0xA9 || Op == 0xCC || Op == 0xE9 || Op == 0xEB) {
+      return;
+    }
+    if (Op >= 0xB0 && Op <= 0xBF) {
+      return Write(false, Op < 0xB8 || DecodeFlags::GetSizeDstFlags(Inst.Flags) == DecodeFlags::SIZE_16BIT);
+    }
+    switch (Op) {
+    case 0x69:
+    case 0x6B: return Write(ReadsAddress, false);
+    case 0xE8: return Call();
+    case 0xC9:
+      if (!FullDst || !FrameDepth) {
+        return Expose();
+      }
+      StackDepth = *FrameDepth - Word;
+      FrameDepth.reset();
+      return;
+    case 0x88:
+    case 0x8A: return Write(ReadsAddress, true);
+    case 0x89:
+    case 0x8B:
+      if (FullDst && Dst == RBP && IsReg(Src, RSP) && StackDepth) {
+        FrameDepth = StackDepth;
+        return;
+      }
+      if (FullDst && Dst == RSP && IsReg(Src, RBP) && FrameDepth) {
+        StackDepth = FrameDepth;
+        return;
+      }
+      return Write(ReadsAddress, DecodeFlags::GetSizeDstFlags(Inst.Flags) == DecodeFlags::SIZE_16BIT);
+    case 0x8D: {
+      const auto FromRSP = PlainDisplacement(Src, RSP);
+      const auto FromRBP = PlainDisplacement(Src, RBP);
+      const auto Depth = FromRSP ? Plus(StackDepth, -*FromRSP) : FromRBP ? Plus(FrameDepth, -*FromRBP) : std::nullopt;
+      if (FullDst && FullAddress && Depth && (Dst == RBP || Dst == RSP)) {
+        (Dst == RBP ? FrameDepth : StackDepth) = Depth;
+        return;
+      }
+      bool Address = false;
+      for (uint8_t Reg = 0; Reg < 16; ++Reg) {
+        Address |= HasAddress(Reg) && AddressUses(Src, Reg);
+      }
+      return Write(Address, DecodeFlags::GetSizeDstFlags(Inst.Flags) == DecodeFlags::SIZE_16BIT);
+    }
+    default: break;
+    }
+  } else if (Secondary) {
+    const auto Op = *Secondary;
+    if ((Op >= 0x80 && Op <= 0x8F) || Op == 0x1F || Op == 0xA3) {
+      return;
+    }
+    if (Op >= 0x40 && Op <= 0x4F) {
+      return Write(ReadsAddress, true);
+    }
+    if (Op >= 0x90 && Op <= 0x9F) {
+      return Write(false, true);
+    }
+    if (Op == 0xAF || Op == 0xB6 || Op == 0xB7 || Op == 0xBE || Op == 0xBF) {
+      return Write(ReadsAddress, Op == 0xAF);
+    }
+  } else if (const auto& Base = BaseOps[Inst.OPRaw]; Inst.OPRaw == 0x63 && Is64BitMode && Base.Type == TYPE_ARCH_DISPATCHER &&
+                                                     Inst.TableInfo == &Base.OpcodeDispatcher.Indirect[1]) {
+    return Write(ReadsAddress, false);
+  } else if (IndexIn(OpSizeModOps, Inst.TableInfo) || IndexIn(RepModOps, Inst.TableInfo) || IndexIn(RepNEModOps, Inst.TableInfo) ||
+             IndexIn(X87F80Ops, Inst.TableInfo) || IndexIn(X87F64Ops, Inst.TableInfo)) {
+    return Write(ReadsAddress, true);
+  } else if (IndexIn(H0F38TableOps, Inst.TableInfo) || IndexIn(H0F3ATableOps, Inst.TableInfo) || IndexIn(VEXTableOps, Inst.TableInfo) ||
+             IndexIn(VEXTableOps_AVX128, Inst.TableInfo)) {
+    return HasAddress(X86State::REG_RAX) || HasAddress(X86State::REG_RDX) ? Expose() : Write(ReadsAddress, true);
+  }
+
+  const bool SecondaryVector = Secondary && ((*Secondary >= 0x10 && *Secondary <= 0x17) || (*Secondary >= 0x28 && *Secondary <= 0x2F) ||
+                                             (*Secondary >= 0x50 && *Secondary <= 0x7F) || *Secondary == 0xC6);
+  if (SecondaryVector) {
+    return Write(ReadsAddress, true);
+  }
+
+  const bool UsesStack = (Primary && ((*Primary >= 0xC2 && *Primary <= 0xC3) || (*Primary >= 0xC8 && *Primary <= 0xCF) || *Primary >= 0xE0)) ||
+                         Group == TYPE_GROUP_1A || (Group == TYPE_GROUP_5 && GroupOp == 3) || (!Primary && !PrimaryGroup && !Secondary && !RegIsOpcode) ||
+                         (Secondary && (*Secondary < 0x40 || (*Secondary & 0xF0) == 0xA0));
+  if (AddressCopies || ReadsAddress || IsReg(Inst.Dest, RSP) || IsReg(Inst.Dest, RBP) || UsesStack) {
+    Expose();
+  }
+}
+
+fextl::vector<PrivateStack> PrivateStack::FindBlockStates(const Decoder::DecodedBlockInformation& Info, uint64_t GuestRIP) {
+  const auto& Blocks = Info.Blocks;
+  fextl::vector<std::optional<PrivateStack>> States(Blocks.size());
+  fextl::vector<size_t> Pending;
+
+  const auto Reach = [&](uint64_t Address, PrivateStack State) {
+    const auto It = std::ranges::lower_bound(Blocks, Address, {}, &Decoder::DecodedBlocks::Entry);
+    if (It == Blocks.end() || It->Entry != Address) {
+      return;
+    }
+    const size_t Index = It - Blocks.begin();
+    if (!States[Index]) {
+      States[Index] = State;
+    } else if (!States[Index]->Merge(State)) {
+      return;
+    }
+    Pending.push_back(Index);
+  };
+
+  Reach(GuestRIP, AtEntry());
+  while (true) {
+    if (Pending.empty()) {
+      for (size_t i = 0; i < Blocks.size(); ++i) {
+        if (Blocks[i].IsEntryPoint && Blocks[i].Entry != GuestRIP && States[i] && !States[i]->KnownAfterCall() && States[i]->Merge({})) {
+          Pending.push_back(i);
+        }
+      }
+      if (Pending.empty()) {
+        break;
+      }
+    }
+    const size_t Index = Pending.back();
+    Pending.pop_back();
+    const auto& Block = Blocks[Index];
+    if (!Block.NumInstructions || Block.BlockStatus != Decoder::DecodedBlockStatus::SUCCESS) {
+      continue;
+    }
+
+    auto State = *States[Index];
+    for (size_t i = 0; i < Block.NumInstructions; ++i) {
+      State.Step(Block.DecodedInstructions[i], Info.Is64BitMode);
+    }
+
+    const auto& Last = Block.DecodedInstructions[Block.NumInstructions - 1];
+    const uint64_t Next = Last.PC + Last.InstSize;
+    const auto Primary = IndexIn(BaseOps, Last.TableInfo);
+    const auto Group = IndexIn(PrimaryInstGroupOps, Last.TableInfo);
+    if ((Last.TableInfo->Flags & InstFlags::FLAGS_SETS_RIP) && IsImmediate(Last.Src[0])) {
+      const uint64_t Target = Next + Last.Src[0].Literal();
+      const bool Call = Primary == 0xE8;
+      Reach(Info.Is64BitMode ? Target : Target & 0xFFFF'FFFFULL, Call ? PrivateStack {} : State);
+    }
+    const bool Return = Primary == 0xC2 || Primary == 0xC3 || Primary == 0xCA || Primary == 0xCB || Primary == 0xCF;
+    const bool Jump = Primary == 0xE9 || Primary == 0xEB || (Group && (*Group >> 6) == TYPE_GROUP_5 - TYPE_GROUP_1 && (*Group & 6) == 4);
+    if (!Return && !Jump) {
+      Reach(Next, State);
+    }
+  }
+
+  fextl::vector<PrivateStack> Result;
+  Result.reserve(Blocks.size());
+  for (const auto& State : States) {
+    Result.push_back(State.value_or(PrivateStack {}));
+  }
+  return Result;
+}
 } // namespace FEXCore::Frontend
