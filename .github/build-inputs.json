@@ -1,0 +1,6 @@
+{
+  "llvm-mingw": {
+    "url": "https://github.com/phorus-group/wine-macos-toolchain/releases/download/v2026.12.2-2c5a59e/llvm-mingw-arm64.tar.xz",
+    "sha256": "da7446c8771ad4b834056d333b08f8e7e30ac4054e894bcf0956a75ce694986f"
+  }
+}

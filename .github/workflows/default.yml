@@ -1,0 +1,127 @@
+name: "Default Workflow"
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - ".github/workflows/**"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".github/actionlint.yaml"
+      - ".github/CODEOWNERS"
+      - "LICENSE"
+    types: [opened, edited, synchronize]
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - ".github/workflows/**"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".github/actionlint.yaml"
+      - ".github/CODEOWNERS"
+      - "LICENSE"
+
+jobs:
+  notify-start:
+    name: default-workflow / Notify pipeline started
+    runs-on: ubuntu-latest
+    outputs:
+      notifications-thread-ts: ${{ steps.slack.outputs.notifications-thread-ts }}
+    steps:
+      - uses: phorus-group/slack-pipeline-notify-action@main
+        id: slack
+        with:
+          slack-token: ${{ secrets.SLACK_BOT_TOKEN }}
+          notifications-channel: "C0AMP6VM0EB"
+          status: running
+          releases-channel: ""
+          release: ${{ github.event_name == 'release' }}
+          release-url: ${{ github.event.release.html_url }}
+
+  build:
+    name: default-workflow / build
+    runs-on: xcode-27
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install the build packages
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          PACKAGES: cmake ninja
+        run: |
+          read -r -a packages <<< "$PACKAGES"
+          brew install "${packages[@]}"
+
+      - name: Download llvm-mingw
+        run: .github/scripts/fetch-input.sh llvm-mingw "$RUNNER_TEMP/toolchain"
+
+      - name: Build and pack FEX
+        env:
+          LLVM_MINGW: ${{ runner.temp }}/toolchain/llvm-mingw
+          BUILD_DIR: ${{ runner.temp }}/build
+          DESTDIR: ${{ runner.temp }}/stage
+          DIST: ${{ runner.temp }}/dist
+        run: |
+          .github/scripts/build-macos.sh
+          .github/scripts/pack-release.sh "$GITHUB_SHA" "$DESTDIR" "$DIST"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fex-arm64
+          path: ${{ runner.temp }}/dist/fex-*.tar.xz
+          compression-level: 0
+
+  enforce-all-checks:
+    name: default-workflow / Enforce all checks
+    needs: [build]
+    if: ${{ !failure() && !cancelled() && github.ref_name != github.event.repository.default_branch && github.event_name != 'release' }}
+    runs-on: ubuntu-latest
+    permissions:
+      checks: read
+    steps:
+      - name: Enforce all checks
+        uses: poseidon/wait-for-status-checks@main
+        with:
+          token: ${{ github.token }}
+          ignore_pattern: ".*Enforce all checks"
+
+  notify-end:
+    name: default-workflow / Notify pipeline finished
+    needs: [build, enforce-all-checks]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    outputs:
+      notifications-thread-ts: ${{ steps.slack.outputs.notifications-thread-ts }}
+    steps:
+      - uses: phorus-group/slack-pipeline-notify-action@main
+        id: slack
+        with:
+          slack-token: ${{ secrets.SLACK_BOT_TOKEN }}
+          notifications-channel: "C0AMP6VM0EB"
+          status: ${{ contains(needs.*.result, 'failure') && 'failure' || 'success' }}
+          releases-channel: ""
+          release: ${{ github.event_name == 'release' }}
+          release-url: ${{ github.event.release.html_url }}
+
+  ci-assistant:
+    needs: [notify-start, build, enforce-all-checks, notify-end]
+    if: ${{ failure() }}
+    uses: phorus-group/workflows/.github/workflows/ci-assistant.yml@main
+    with:
+      slack-failure-channel: "C0AMP6VM0EB"
+      slack-thread-ts: ${{ needs.notify-end.outputs.notifications-thread-ts || needs.notify-start.outputs.notifications-thread-ts }}
+      admin-users: ${{ vars.CI_ASSISTANT_ADMIN_USERS }}
+      banned-users: ${{ vars.CI_ASSISTANT_BANNED_USERS }}
+      github-app-id: "3210197"
+    secrets:
+      claude-code-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      slack-bot-token: ${{ secrets.SLACK_BOT_TOKEN }}
+      github-app-private-key: ${{ secrets.CI_ASSISTANT_PRIVATE_KEY }}
