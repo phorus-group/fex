@@ -54,6 +54,7 @@ bool SyscallHandler::HandleSegfault(FEXCore::Core::InternalThreadState* Thread, 
   if (FaultAddress >= CallRetStackInfo.AllocationBase && FaultAddress < CallRetStackInfo.AllocationEnd) {
     // Reset REG_CALLRET_SP to the default location to allow for underflows/overflows
     ArchHelpers::Context::SetArmReg(ucontext, 25, CallRetStackInfo.DefaultLocation);
+    reinterpret_cast<uint64_t*>(CallRetStackInfo.DefaultLocation)[3] = 0;
     return true;
   }
 

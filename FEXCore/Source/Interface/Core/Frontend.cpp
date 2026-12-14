@@ -2260,7 +2260,8 @@ void PrivateStack::Step(const DecodedInst& Inst, bool Is64BitMode) {
   }
 }
 
-fextl::vector<PrivateStack> PrivateStack::FindBlockStates(const Decoder::DecodedBlockInformation& Info, uint64_t GuestRIP) {
+fextl::vector<PrivateStack>
+PrivateStack::FindBlockStates(const Decoder::DecodedBlockInformation& Info, uint64_t GuestRIP, const PrivateStack& EntryState) {
   const auto& Blocks = Info.Blocks;
   fextl::vector<std::optional<PrivateStack>> States(Blocks.size());
   fextl::vector<size_t> Pending;
@@ -2279,7 +2280,7 @@ fextl::vector<PrivateStack> PrivateStack::FindBlockStates(const Decoder::Decoded
     Pending.push_back(Index);
   };
 
-  Reach(GuestRIP, AtEntry());
+  Reach(GuestRIP, EntryState);
   while (true) {
     if (Pending.empty()) {
       for (size_t i = 0; i < Blocks.size(); ++i) {

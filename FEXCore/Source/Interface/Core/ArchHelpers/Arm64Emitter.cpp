@@ -778,6 +778,10 @@ void Arm64Emitter::SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOp
   }
 }
 
+void Arm64Emitter::ClearCallStack() {
+  str(ARMEmitter::XReg::zr, REG_CALLRET_SP, CALLRET_ENTRY_STACK);
+}
+
 void Arm64Emitter::FillStaticRegs(FillStaticRegOptions Options) {
   auto FindTempReg = [this](uint32_t* GPRFillMask) -> std::optional<ARMEmitter::Register> {
     for (auto Reg : StaticRegisters) {

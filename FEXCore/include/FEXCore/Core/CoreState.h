@@ -384,6 +384,7 @@ struct JITPointers {
   uint64_t PrintVectorValue {};
   uint64_t PrintMsgValue {};
   uint64_t ThreadRemoveCodeEntryFromJIT {};
+  uint64_t AddEntryWithFrame {};
   uint64_t CPUIDObj {};
   uint64_t CPUIDFunction {};
   uint64_t XCRFunction {};
@@ -421,6 +422,7 @@ struct JITPointers {
   uint64_t ThreadDispatchSyscallHandler {};
   uint64_t ThreadDispatchCPUIDHandler {};
   uint64_t ThreadDispatchRemoveCodeEntry {};
+  uint64_t DispatchEntryWithFrame {};
   uint64_t GuestSignal_SynchronousFault {};
   uint64_t SignalReturnHandler {};
   uint64_t SignalReturnHandlerRT {};

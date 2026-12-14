@@ -96,6 +96,8 @@ struct GuestToHostMap {
     fextl::vector<std::pair<uint64_t, uintptr_t>> EntryPoints;
     fextl::vector<std::pair<uint64_t, uint64_t>> GuestRanges;
     fextl::vector<uint64_t> CodePages;
+    uint64_t GuestEntry;
+    bool ChecksCallStack;
     uint64_t GuestBegin;
     uint64_t GuestSize;
     std::array<uint64_t, 2> GuestHash;

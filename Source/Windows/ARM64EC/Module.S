@@ -45,6 +45,7 @@
 .globl DispatchJump
 DispatchJump:
   str lr, [sp, #-8]! // Push return address to stack, this will be popped by the x86 RET instr.
+  mov x13, #0
   b check_target_ec
 
   // __os_arm64x_dispatch_ret in ARM64EC docs
@@ -52,6 +53,7 @@ DispatchJump:
 .globl RetToEntryThunk
 RetToEntryThunk:
   mov x9, lr
+  mov x13, #0
 
 check_target_ec:
   // Check if target is in fact x86 code
@@ -69,6 +71,7 @@ check_target_ec:
 .globl ExitToX64
 ExitToX64:
   str lr, [sp, #-8]! // Push return address to stack, this will be popped by the x86 RET instr.
+  mov x13, sp
 
 enter_jit:
   ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo

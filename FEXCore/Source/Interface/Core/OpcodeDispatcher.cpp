@@ -4196,9 +4196,16 @@ void OpDispatchBuilder::SetPrivateFrame(uint64_t BlockEntry, const Frontend::Pri
   Op->FrameToStack = State.FrameToStack();
 }
 
+void OpDispatchBuilder::SetCallStackCheck(uint64_t BlockEntry) {
+  auto Op = GetOpHeader(WrapNode(JumpTargets.find(BlockEntry)->second.BlockEntry))->CW<IR::IROp_CodeBlock>();
+  Op->ChecksCallStack = true;
+}
+
 void OpDispatchBuilder::BeginFunction(uint64_t RIP, const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>* Blocks,
                                       uint32_t NumInstructions, bool _Is64BitMode, bool MonoBackpatcherBlock) {
   Entry = RIP;
+  KeepsCallStack = false;
+  PrivateStackUsed = false;
   Is64BitMode = _Is64BitMode;
   LOGMAN_THROW_A_FMT(Is64BitMode == CTX->Config.Is64BitMode, "Expected operating mode to not change at runtime!");
   IsMonoBackpatcherBlock = MonoBackpatcherBlock;
@@ -4212,6 +4219,7 @@ void OpDispatchBuilder::BeginFunction(uint64_t RIP, const fextl::vector<FEXCore:
 }
 
 void OpDispatchBuilder::Finalize() {
+  KeepsCallStack = false;
   // This usually doesn't emit any IR but in the case of hitting the block instruction limit it will
   FlushRegisterCache();
   const auto GPRSize = GetGPROpSize();
@@ -4702,7 +4710,10 @@ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, con
     LOGMAN_MSG_A_FMT("Unknown Src Type: {}\n", Operand.Type);
   }
 
-  A.NonTSO |= AccessType == MemoryAccessType::DEFAULT && !A.Segment && A.AddrSize == GPRSize && IsPrivateStack(Op, Operand);
+  if (AccessType == MemoryAccessType::DEFAULT && !A.Segment && A.AddrSize == GPRSize && IsPrivateStack(Op, Operand)) {
+    A.NonTSO = true;
+    PrivateStackUsed = true;
+  }
 
   return A;
 }

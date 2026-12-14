@@ -194,8 +194,6 @@ ThreadManager::CreateThread(const FEXCore::Core::CPUState* NewThreadState, uint6
   // Set the base used for invalidation to the start past the guard pages
   ThreadStateObject->Thread->CallRetStackBase = reinterpret_cast<void*>(AllocBase + FEXCore::Core::InternalThreadState::CALLRET_GUARD_SIZE);
   ::mprotect(ThreadStateObject->Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE, PROT_READ | PROT_WRITE);
-  ::mprotect(reinterpret_cast<void*>(AllocBase + FEXCore::Core::InternalThreadState::CALLRET_FRAME_OFFSET),
-             FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + FEXCore::Core::InternalThreadState::CALLRET_GUARD_SIZE, PROT_READ | PROT_WRITE);
   Frame->State.callret_sp = ThreadStateObject->GetCallRetStackInfo().DefaultLocation;
 
   ThreadStateObject->Thread->FrontendPtr = ThreadStateObject;

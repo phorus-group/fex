@@ -31,9 +31,6 @@ void InitializeThread(FEXCore::Core::InternalThreadState* Thread) {
 
   Thread->CallRetStackBase = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(CallRetStackAlloc) + FEXCore::Core::InternalThreadState::CALLRET_GUARD_SIZE);
   ::VirtualAlloc(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE, MEM_COMMIT, PAGE_READWRITE);
-  ::VirtualAlloc(reinterpret_cast<uint8_t*>(Thread->CallRetStackBase) + FEXCore::Core::InternalThreadState::CALLRET_FRAME_OFFSET -
-                   FEXCore::Core::InternalThreadState::CALLRET_GUARD_SIZE,
-                 FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + FEXCore::Core::InternalThreadState::CALLRET_GUARD_SIZE, MEM_COMMIT, PAGE_READWRITE);
 
   Thread->CurrentFrame->State.callret_sp = GetInfoThread(Thread).DefaultLocation;
 }
@@ -48,6 +45,7 @@ bool HandleAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t 
   if (Address >= CallRetStackInfo.AllocationBase && Address < CallRetStackInfo.AllocationEnd) {
     LogMan::Msg::DFmt("Call-ret stack inbalance: {:X}", Address);
     CallRetSPReg = CallRetStackInfo.DefaultLocation;
+    reinterpret_cast<uint64_t*>(CallRetSPReg)[3] = 0;
     return true;
   }
   return false;

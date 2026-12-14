@@ -208,12 +208,12 @@ public:
   }
   IRPair<IROp_ExitFunction> ExitFunction(Ref NewRIP, BranchHint Hint = BranchHint::None) {
     FlushRegisterCache();
-    return _ExitFunction(GetOpSize(NewRIP), NewRIP, Hint, InvalidNode, InvalidNode);
+    return _ExitFunction(GetOpSize(NewRIP), NewRIP, Hint, InvalidNode, InvalidNode, 0, 0, KeepsCallStack);
   }
   IRPair<IROp_ExitFunction> ExitFunction(Ref NewRIP, BranchHint Hint, Ref CallReturnAddress, Ref CallReturnBlock,
                                          uint64_t PatchSiteAddress = 0, uint64_t PatchSiteSize = 0) {
     FlushRegisterCache();
-    return _ExitFunction(GetOpSize(NewRIP), NewRIP, Hint, CallReturnAddress, CallReturnBlock, PatchSiteAddress, PatchSiteSize);
+    return _ExitFunction(GetOpSize(NewRIP), NewRIP, Hint, CallReturnAddress, CallReturnBlock, PatchSiteAddress, PatchSiteSize, KeepsCallStack);
   }
   IRPair<IROp_Break> Break(BreakDefinition Reason, Ref RelocatedPC = nullptr) {
     FlushRegisterCache();
@@ -372,8 +372,13 @@ public:
 
   bool IsPrivateStack(const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand) const;
   void SetPrivateFrame(uint64_t BlockEntry, const Frontend::PrivateStack& State);
-  void SetPrivateStack(const Frontend::PrivateStack& State) {
-    StackState = State;
+  void SetCallStackCheck(uint64_t BlockEntry);
+  void SetPrivateStack(const Frontend::PrivateStack& Before, const Frontend::PrivateStack& After) {
+    StackState = Before;
+    KeepsCallStack = Before.SameAsAtEntry() && After.SameAsAtEntry();
+  }
+  bool UsesPrivateStack() const {
+    return PrivateStackUsed;
   }
 
   void BeginFunction(uint64_t RIP, const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>* Blocks, uint32_t NumInstructions,
@@ -2758,6 +2763,8 @@ private:
 
   [[nodiscard]]
   Frontend::PrivateStack StackState {};
+  bool KeepsCallStack {};
+  bool PrivateStackUsed {};
 
   bool IsTSOEnabled(RegClass Class) const {
     if (ForceTSO == ForceTSOMode::ForceEnabled) {

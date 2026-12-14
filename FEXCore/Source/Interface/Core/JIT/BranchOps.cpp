@@ -43,12 +43,24 @@ DEF_OP(CallbackReturn) {
   ret();
 }
 
-void Arm64JITCore::EmitPrivateFrameStore(const IR::OrderedNodeWrapper& CallReturnBlock) {
-  const auto Block = IR->GetOp<IR::IROp_CodeBlock>(CallReturnBlock);
-  if (Block->PrivateFrame) {
-    add(ARMEmitter::Size::i64Bit, TMP1, REG_CALLRET_SP, FEXCore::Core::InternalThreadState::CALLRET_FRAME_OFFSET);
-    stur(StaticRegisters[Block->KnowsStack ? X86State::REG_RSP : X86State::REG_RBP].X(), TMP1, -0x10);
-  }
+void Arm64JITCore::EmitCallStackStore(const IR::OrderedNodeWrapper& CallReturnBlock) {
+  const auto Stack = StaticRegisters[X86State::REG_RSP].X();
+  const auto Block = CallReturnBlock.IsInvalid() ? nullptr : IR->GetOp<IR::IROp_CodeBlock>(CallReturnBlock);
+  const auto Frame = Block && Block->PrivateFrame && !Block->KnowsStack ? StaticRegisters[X86State::REG_RBP].X() : Stack;
+  stp<ARMEmitter::IndexType::OFFSET>(Frame, Stack, REG_CALLRET_SP, CALLRET_ENTRY_FRAME - CALLRET_ENTRY_SIZE);
+}
+
+void Arm64JITCore::EmitCallStackCheck(uint64_t RIP) {
+  ARMEmitter::ForwardLabel l_SameStack;
+  ldr(TMP1, REG_CALLRET_SP, CALLRET_ENTRY_STACK);
+  sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, StaticRegisters[X86State::REG_RSP]);
+  (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &l_SameStack);
+
+  InsertGuestRIPMove(TMP1, RIP);
+  str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
+  ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatchEntryWithFrame));
+  br(TMP2);
+  (void)Bind(&l_SameStack);
 }
 
 void Arm64JITCore::EmitPrivateFrameCheck(uint64_t RIP, const IR::IROp_CodeBlock& Block) {
@@ -56,8 +68,7 @@ void Arm64JITCore::EmitPrivateFrameCheck(uint64_t RIP, const IR::IROp_CodeBlock&
   const auto Stack = StaticRegisters[X86State::REG_RSP];
   ARMEmitter::ForwardLabel l_SameFrame;
 
-  add(ARMEmitter::Size::i64Bit, TMP1, REG_CALLRET_SP, FEXCore::Core::InternalThreadState::CALLRET_FRAME_OFFSET);
-  ldur(TMP1, TMP1, -0x10);
+  ldur(TMP1, REG_CALLRET_SP, CALLRET_ENTRY_FRAME - CALLRET_ENTRY_SIZE);
   if (Block.KnowsStack) {
     add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 8);
     sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, Stack);
@@ -72,6 +83,7 @@ void Arm64JITCore::EmitPrivateFrameCheck(uint64_t RIP, const IR::IROp_CodeBlock&
   }
   (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &l_SameFrame);
 
+  ClearCallStack();
   InsertGuestRIPMove(TMP1, RIP);
   str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
   ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
@@ -90,6 +102,10 @@ DEF_OP(ExitFunction) {
   }
 
   uint64_t NewRIP;
+
+  if (Op->Hint != IR::BranchHint::Call && Op->Hint != IR::BranchHint::Return && !Op->KeepsCallStack) {
+    ClearCallStack();
+  }
 
   if constexpr (Context::BLOCK_DEBUGGING) {
     // Skip block linking when BLOCK_DEBUGGING as it adds overhead and is unncessary.
@@ -145,7 +161,7 @@ DEF_OP(ExitFunction) {
       //
       // Call with known return block - unlinked
       //    00: adr TMP1, 0xC
-      //    04: stp RetReg, TMP1, [SpReg, -0x10]!
+      //    04: stp RetReg, TMP1, [SpReg, -0x20]!
       //    08: bl JmpThunk00
       //    JmpThunk00:
       //    00: b 0x8
@@ -158,12 +174,12 @@ DEF_OP(ExitFunction) {
       //
       // Call with known return block after backpatching - linked in branch immediate range
       //    00: adr TMP1, 0xC
-      //    04: stp RetReg, TMP1, [SpReg, -0x10]!
+      //    04: stp RetReg, TMP1, [SpReg, -0x20]!
       //    08: bl HostCode                                        - MODIFIED
       //
       // Call with known return block after backpatching - linked out of range
       //    00: adr TMP1, 0xC
-      //    04: stp RetReg, TMP1, [SpReg, -0x10]!
+      //    04: stp RetReg, TMP1, [SpReg, -0x20]!
       //    08: bl JmpThunk00
       //    JmpThunk00:
       //    00: ldr TMP1, 0x10                                     - MODIFIED 2nd
@@ -202,14 +218,14 @@ DEF_OP(ExitFunction) {
       ARMEmitter::ForwardLabel l_BranchHost;
       ARMEmitter::ForwardLabel l_CallReturn;
       if (Op->Hint == IR::BranchHint::Call) {
+        EmitCallStackStore(Op->CallReturnBlock);
         if (!Op->CallReturnBlock.IsInvalid()) {
           auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
-          EmitPrivateFrameStore(Op->CallReturnBlock);
           PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
           (void)adr(TMP1, &l_CallReturn);
-          stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
+          stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -CALLRET_ENTRY_SIZE);
         } else {
-          stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
+          stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -CALLRET_ENTRY_SIZE);
         }
       } else if (Op->Hint == IR::BranchHint::CheckTF) {
         ARMEmitter::ForwardLabel TFUnset;
@@ -234,9 +250,10 @@ DEF_OP(ExitFunction) {
 
     if (Op->Hint == IR::BranchHint::Return) {
       // First try to pop from the call-ret stack, otherwise follow the normal path (but ending in a ret)
-      ldp<ARMEmitter::IndexType::POST>(TMP1, TMP2, REG_CALLRET_SP, 0x10);
+      ldp<ARMEmitter::IndexType::POST>(TMP1, TMP2, REG_CALLRET_SP, CALLRET_ENTRY_SIZE);
       sub(TMP1, TMP1, RipReg.X());
       (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
+      ClearCallStack();
     }
 
     // L1 Cache
@@ -258,14 +275,14 @@ DEF_OP(ExitFunction) {
     (void)Bind(&SkipFullLookup);
     if (Op->Hint == IR::BranchHint::Call) {
       ARMEmitter::ForwardLabel l_CallReturn;
+      EmitCallStackStore(Op->CallReturnBlock);
       if (!Op->CallReturnBlock.IsInvalid()) {
         auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
-        EmitPrivateFrameStore(Op->CallReturnBlock);
         PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
         (void)adr(TMP1, &l_CallReturn);
-        stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
+        stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -CALLRET_ENTRY_SIZE);
       } else {
-        stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
+        stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -CALLRET_ENTRY_SIZE);
       }
       blr(TMP2);
       (void)Bind(&l_CallReturn);

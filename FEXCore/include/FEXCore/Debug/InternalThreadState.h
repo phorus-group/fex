@@ -109,10 +109,9 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
   ///< Data pointer for exclusive use by the frontend
   void* FrontendPtr;
 
-  static constexpr size_t CALLRET_STACK_SIZE {0x400000};
+  static constexpr size_t CALLRET_STACK_SIZE {0x800000};
   static constexpr size_t CALLRET_GUARD_SIZE {0x4000};
-  static constexpr size_t CALLRET_FRAME_OFFSET {CALLRET_STACK_SIZE + 2 * CALLRET_GUARD_SIZE};
-  static constexpr size_t CALLRET_ALLOC_SIZE {CALLRET_GUARD_SIZE + CALLRET_FRAME_OFFSET + CALLRET_STACK_SIZE};
+  static constexpr size_t CALLRET_ALLOC_SIZE {CALLRET_STACK_SIZE + 2 * CALLRET_GUARD_SIZE};
 
   // The low address of the call-ret stack allocation (not including guard pages)
   void* CallRetStackBase {};

@@ -74,6 +74,7 @@ constexpr auto VTMP2 = ARMEmitter::VReg::v17;
 // Entry/Exit ABI
 constexpr auto EC_CALL_CHECKER_PC_REG = ARMEmitter::XReg::x9;
 constexpr auto EC_ENTRY_CPUAREA_REG = ARMEmitter::XReg::x17;
+constexpr auto EC_ENTRY_CALL_STACK_REG = ARMEmitter::XReg::x13;
 
 // Predicate register for X87 SVE Optimization
 constexpr auto SVE_OPT_PRED = ARMEmitter::PReg::p2;
@@ -88,6 +89,10 @@ constexpr size_t CPU_AREA_EMULATOR_DATA_OFFSET = 0x30;
 
 constexpr uint64_t EC_CODE_BITMAP_MAX_ADDRESS = 1ULL << 47;
 #endif
+
+constexpr int32_t CALLRET_ENTRY_SIZE = 0x20;
+constexpr int32_t CALLRET_ENTRY_FRAME = 0x10;
+constexpr int32_t CALLRET_ENTRY_STACK = 0x18;
 
 // Will force one single instruction block to be generated first if set when entering the JIT filling SRA.
 // FillStaticRegs must preserve this
@@ -165,6 +170,7 @@ protected:
     bool NZCV {true};
   };
 
+  void ClearCallStack();
   void SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOptions Options);
   void FillStaticRegs(FillStaticRegOptions Options);
 

@@ -657,6 +657,7 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
     Ptrs.PrintMsgValue = reinterpret_cast<uint64_t>(PrintMsg);
 
     Ptrs.ThreadRemoveCodeEntryFromJIT = reinterpret_cast<uintptr_t>(&Context::ContextImpl::ThreadRemoveCodeEntryFromJit);
+    Ptrs.AddEntryWithFrame = reinterpret_cast<uintptr_t>(&Context::ContextImpl::AddEntryWithFrame);
     Ptrs.MonoBackpatcherWrite = reinterpret_cast<uint64_t>(&Context::ContextImpl::MonoBackpatcherWrite);
     Ptrs.CPUIDObj = reinterpret_cast<uint64_t>(&CTX->CPUID);
 
@@ -1005,6 +1006,9 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
           EmitPrivateFrameCheck(BlockStartRIP, *BlockIROp);
         } else {
           CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
+          if (BlockIROp->ChecksCallStack) {
+            EmitCallStackCheck(BlockStartRIP);
+          }
         }
 
         EmitEntryPoint(JITCodeHeaderLabel, CheckTF);

@@ -657,7 +657,8 @@ private:
    * @param Constant - The guest RIP that will be relocated
    */
   void InsertGuestRIPMove(ARMEmitter::Register Reg, uint64_t Constant);
-  void EmitPrivateFrameStore(const IR::OrderedNodeWrapper& CallReturnBlock);
+  void EmitCallStackStore(const IR::OrderedNodeWrapper& CallReturnBlock);
+  void EmitCallStackCheck(uint64_t RIP);
   void EmitPrivateFrameCheck(uint64_t RIP, const IR::IROp_CodeBlock& Block);
 
   void InsertGuestPatchableMove(FEXCore::CPU::RelocationTypes Type, ARMEmitter::Register Reg, uint64_t Value, uint64_t SiteAddress,

@@ -410,6 +410,7 @@ public:
   ContextImpl(const FEXCore::HostFeatures& Features);
 
   static void ThreadRemoveCodeEntryFromJit(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
+  static void AddEntryWithFrame(FEXCore::Core::CpuStateFrame* Frame);
 
   // This is used as a replacement for the SMC writes in the mono callsite backpatcher that avoids atomic operations
   // (safe as the invalidation mutex is locked) and manually invalidates the modified range. Allowing SMC to be detected
@@ -448,7 +449,8 @@ public:
   TryCompileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst, bool CheckWritableCode);
 
   bool CanReuseBlocks(const FEXCore::Core::InternalThreadState* Thread) const;
-  void StoreReusableBlock(FEXCore::Core::InternalThreadState* Thread, const CPU::CPUBackend::CompiledCode& CompiledCode);
+  void StoreReusableBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, const CPU::CPUBackend::CompiledCode& CompiledCode);
+  bool IsEnteredWithFrame(uint64_t GuestRIP);
   std::optional<uintptr_t> ReuseBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP);
   uintptr_t CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
 
@@ -521,6 +523,8 @@ private:
   FEX_CONFIG_OPT(AppFilename, APP_FILENAME);
 
   std::shared_mutex CustomIRMutex;
+  std::shared_mutex EnteredWithFrameMutex;
+  fextl::unordered_map<uint64_t, std::array<uint8_t, 16>> EnteredWithFrame;
   std::atomic<bool> HasCustomIRHandlers {};
   struct CustomIRHandlerEntry final {
     CustomIREntrypointHandler Handler;

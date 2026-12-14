@@ -289,12 +289,16 @@ public:
     return State;
   }
 
-  static fextl::vector<PrivateStack> FindBlockStates(const Decoder::DecodedBlockInformation& Info, uint64_t GuestRIP);
+  static fextl::vector<PrivateStack>
+  FindBlockStates(const Decoder::DecodedBlockInformation& Info, uint64_t GuestRIP, const PrivateStack& EntryState);
 
   void Step(const X86Tables::DecodedInst& Inst, bool Is64BitMode);
   bool Contains(uint8_t BaseReg, int64_t Displacement, uint64_t Size) const;
   bool KnownAfterCall() const {
     return !Exposed && (FrameDepth || StackDepth.value_or(0) > 0);
+  }
+  bool SameAsAtEntry() const {
+    return !Exposed && StackDepth == 0 && !FrameDepth && !AddressCopies;
   }
   bool KnowsStack() const {
     return StackDepth.has_value();

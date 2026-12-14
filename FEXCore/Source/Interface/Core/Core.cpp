@@ -763,7 +763,8 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
     }
 #endif
 
-    const auto StackStates = Frontend::PrivateStack::FindBlockStates(*BlockInfo, GuestRIP);
+    const auto StackStates = Frontend::PrivateStack::FindBlockStates(
+      *BlockInfo, GuestRIP, IsEnteredWithFrame(GuestRIP) ? Frontend::PrivateStack {} : Frontend::PrivateStack::AtEntry());
     for (size_t j = 0; j < CodeBlocks.size(); ++j) {
       if (StackStates[j].KnownAfterCall() && CodeBlocks[j].IsEntryPoint && CodeBlocks[j].Entry != GuestRIP) {
         Thread->OpDispatcher->SetPrivateFrame(CodeBlocks[j].Entry, StackStates[j]);
@@ -913,8 +914,9 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
           }
 
           Thread->OpDispatcher->SetForceTSO(ForceTSO);
-          Thread->OpDispatcher->SetPrivateStack(StackState);
+          const auto StackBefore = StackState;
           StackState.Step(*DecodedInfo, BlockInfo->Is64BitMode);
+          Thread->OpDispatcher->SetPrivateStack(StackBefore, StackState);
           Thread->OpDispatcher->SetFollowingInstructions(DecodedInfo + 1, InstsInBlock - i - 1);
           std::invoke(Fn, Thread->OpDispatcher, DecodedInfo);
           if (Thread->OpDispatcher->HadDecodeFailure()) {
@@ -991,6 +993,9 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
     }
 #endif
 
+    if (Thread->OpDispatcher->UsesPrivateStack()) {
+      Thread->OpDispatcher->SetCallStackCheck(GuestRIP);
+    }
     Thread->OpDispatcher->Finalize();
   }
 
@@ -1136,7 +1141,7 @@ bool ContextImpl::CanReuseBlocks(const FEXCore::Core::InternalThreadState* Threa
   return !AreMonoHacksActive() && !State.flags[X86State::RFLAG_TF_RAW_LOC] && !State.Dr7;
 }
 
-void ContextImpl::StoreReusableBlock(FEXCore::Core::InternalThreadState* Thread, const CPU::CPUBackend::CompiledCode& CompiledCode) {
+void ContextImpl::StoreReusableBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, const CPU::CPUBackend::CompiledCode& CompiledCode) {
   const auto BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
   if (BlockInfo->InValidatedRange) {
     return;
@@ -1163,6 +1168,8 @@ void ContextImpl::StoreReusableBlock(FEXCore::Core::InternalThreadState* Thread,
       return;
     }
   }
+  Block->GuestEntry = GuestRIP;
+  Block->ChecksCallStack = Thread->OpDispatcher->UsesPrivateStack();
   Block->GuestBegin = Begin;
   Block->GuestSize = End - Begin;
   Block->GuestHash = HashGuestRanges(Block->GuestRanges, Code, Begin);
@@ -1187,7 +1194,7 @@ std::optional<uintptr_t> ContextImpl::ReuseBlock(FEXCore::Core::InternalThreadSt
       Block = It->second;
     }
   }
-  if (!Block) {
+  if (!Block || (Block->ChecksCallStack && IsEnteredWithFrame(Block->GuestEntry))) {
     return std::nullopt;
   }
 
@@ -1259,7 +1266,9 @@ ContextImpl::TryCompileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_
   std::optional<uint64_t> DiskCacheGuestCodeKey;
   {
     FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedDiskCacheLookupTime);
-    Hit = DiskCache.Lookup(Thread, Region, GuestRIP, DiskCacheGuestCodeKey);
+    if (!IsEnteredWithFrame(GuestRIP)) {
+      Hit = DiskCache.Lookup(Thread, Region, GuestRIP, DiskCacheGuestCodeKey);
+    }
     // A cached block need not check its instructions, so none runs from a page whose writes don't fault, see
     // ExecutableRangeInfo::ValidateCode
     if (Hit && std::ranges::any_of(Hit->GuestPages,
@@ -1423,7 +1432,7 @@ ContextImpl::TryCompileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_
     Thread->LookupCache->AddBlockMapping(Thread, GuestAddr, CodePages, HostAddr);
   }
   if (MayReuseLater && NeedsAddGuestCodeRanges && !HasConstantCodeCheck) {
-    StoreReusableBlock(Thread, CompiledCode);
+    StoreReusableBlock(Thread, GuestRIP, CompiledCode);
   }
 
   // Clear any relocations that might have been generated
@@ -1492,6 +1501,37 @@ void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadS
 
 void ContextImpl::ThreadRemoveCodeEntryFromJit(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP) {
   static_cast<ContextImpl*>(Frame->Thread->CTX)->SyscallHandler->InvalidateGuestCodeRange(Frame->Thread, GuestRIP, 1);
+}
+
+bool ContextImpl::IsEnteredWithFrame(uint64_t GuestRIP) {
+  std::shared_lock lk(EnteredWithFrameMutex);
+  const auto It = EnteredWithFrame.find(GuestRIP);
+  if (It == EnteredWithFrame.end()) {
+    return false;
+  }
+  decltype(It->second) Code {};
+  FEXCore::ArchHelpers::Arm64::FaultSafeCopy(Code.data(), reinterpret_cast<const void*>(GuestRIP), Code.size());
+  return Code == It->second;
+}
+
+void ContextImpl::AddEntryWithFrame(FEXCore::Core::CpuStateFrame* Frame) {
+  const auto Thread = Frame->Thread;
+  const auto CTX = static_cast<ContextImpl*>(Thread->CTX);
+  const uint64_t GuestRIP = Frame->State.rip;
+
+  auto lk_inval = GuardSignalDeferringSection<std::shared_lock>(CTX->CodeInvalidationMutex, Thread);
+  {
+    std::unique_lock lk(CTX->EnteredWithFrameMutex);
+    auto& Code = CTX->EnteredWithFrame[GuestRIP];
+    Code = {};
+    FEXCore::ArchHelpers::Arm64::FaultSafeCopy(Code.data(), reinterpret_cast<const void*>(GuestRIP), Code.size());
+  }
+  auto lk = Thread->LookupCache->AcquireWriteLock();
+  {
+    FEXCore::Allocator::ScopedJITWrite JITWrite;
+    Thread->LookupCache->Shared->Erase(GuestRIP, lk);
+  }
+  Thread->LookupCache->InvalidateCache(GuestRIP, lk);
 }
 
 std::optional<CustomIRResult>

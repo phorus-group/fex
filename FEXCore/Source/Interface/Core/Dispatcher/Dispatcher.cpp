@@ -91,6 +91,7 @@ void Dispatcher::EmitDispatcher() {
   AbsoluteLoopTopAddressFillSRA = GetCursorAddress<uint64_t>();
 
   FillStaticRegs();
+  ClearCallStack();
   ldr(RipReg, STATE_PTR(CpuStateFrame, State.rip));
   (void)cbnz(ARMEmitter::Size::i32Bit, ENTRY_FILL_SRA_SINGLE_INST_REG, &CompileSingleStep);
 
@@ -102,6 +103,7 @@ void Dispatcher::EmitDispatcher() {
   AbsoluteLoopTopAddressEnterECFillSRA = GetCursorAddress<uint64_t>();
   ldr(STATE, EC_ENTRY_CPUAREA_REG, CPU_AREA_EMULATOR_DATA_OFFSET);
   FillStaticRegs();
+  ClearCallStack();
 
   ldr(RipReg, STATE_PTR(CpuStateFrame, State.rip));
   // Force a single instruction block if ENTRY_FILL_SRA_SINGLE_INST_REG is nonzero entering the JIT, used for inline SMC handling.
@@ -129,11 +131,16 @@ void Dispatcher::EmitDispatcher() {
   ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, REG_CALLRET_SP);
   // EC_CALL_CHECKER_PC_REG is REG_PF which isn't touched by any of the above
   sub(ARMEmitter::Size::i64Bit, TMP1, EC_CALL_CHECKER_PC_REG, TMP1);
-  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
+  ARMEmitter::ForwardLabel NotReturn;
+  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &NotReturn);
 
   // If the entry at the TOS is for the target address, pop it and return to the JIT code
-  add(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, 0x10);
+  add(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, CALLRET_ENTRY_SIZE);
   ret(TMP2);
+
+  (void)Bind(&NotReturn);
+  str(EC_ENTRY_CALL_STACK_REG, REG_CALLRET_SP, CALLRET_ENTRY_STACK);
+  (void)b(&LoopTop);
 
   // Enter JIT
 #endif
@@ -487,7 +494,8 @@ void Dispatcher::EmitDispatcher() {
 
     // load static regs
     FillStaticRegs();
-    stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
+    stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -CALLRET_ENTRY_SIZE);
+    ClearCallStack();
 
     // Now go back to the regular dispatcher loop
     (void)b(&LoopTop);
@@ -659,7 +667,25 @@ void Dispatcher::EmitDispatcher() {
       .OptionalReg2 = ARMEmitter::Reg::r2,
     });
 
+    ClearCallStack();
+
     // Now go back to the regular dispatcher loop
+    (void)b(&LoopTop);
+  }
+
+  {
+    DispatchEntryWithFrame = GetCursorAddress<uint64_t>();
+    EmitSignalGuardedRegion([&]() {
+      SpillStaticRegs(TMP1);
+      mov(ARMEmitter::XReg::x0, STATE);
+      ldr(ARMEmitter::XReg::x1, STATE_PTR(CpuStateFrame, Pointers.AddEntryWithFrame));
+      if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
+        GenerateIndirectRuntimeCall<void, void*>(ARMEmitter::Reg::r1);
+      } else {
+        blr(ARMEmitter::Reg::r1);
+      }
+      FillStaticRegs();
+    });
     (void)b(&LoopTop);
   }
 
@@ -2741,6 +2767,7 @@ void Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread) 
     Ptrs.ThreadDispatchSyscallHandler = ThreadDispatchSyscallHandler;
     Ptrs.ThreadDispatchCPUIDHandler = ThreadDispatchCPUIDHandler;
     Ptrs.ThreadDispatchRemoveCodeEntry = ThreadDispatchRemoveCodeEntry;
+    Ptrs.DispatchEntryWithFrame = DispatchEntryWithFrame;
     Ptrs.GuestSignal_SynchronousFault = GuestSignal_SynchronousFault;
     Ptrs.SignalReturnHandler = SignalHandlerReturnAddress;
     Ptrs.SignalReturnHandlerRT = SignalHandlerReturnAddressRT;
