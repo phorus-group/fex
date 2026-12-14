@@ -154,6 +154,7 @@ public:
     CFInverted = CFInvertedABI;
 
     FlushRegisterCache();
+    ZeroAVXHighInContext = 0;
 
     // Start block in X87 state.
     // This is important to ensure that blocks always start with the same state independently of predecessors
@@ -1359,6 +1360,20 @@ public:
       Bits &= Mask;
     }
 
+    for (uint32_t i = 0; i < 16; ++i) {
+      const uint64_t Bit = 1ull << (AVXHigh0Index + i);
+      if (!(Bits & Bit)) {
+        continue;
+      }
+      if (!IsZeroVector(RegCache.Value[AVXHigh0Index + i])) {
+        ZeroAVXHighInContext &= ~Bit;
+      } else if (ZeroAVXHighInContext & Bit) {
+        Bits &= ~Bit;
+      } else {
+        ZeroAVXHighInContext |= Bit;
+      }
+    }
+
     while (Bits != 0) {
       uint32_t Index = 63 - std::countl_zero(Bits);
       Ref Value = RegCache.Value[Index];
@@ -1530,6 +1545,7 @@ private:
   // Used during new op bringup
   bool ShouldDump {false};
   bool WriteBackVectorCacheEachInst {false};
+  uint64_t ZeroAVXHighInContext {};
 
   using SaveStoreAVXStatePtr = void (OpDispatchBuilder::*)(Ref MemBase);
   using DefaultAVXStatePtr = void (OpDispatchBuilder::*)();
@@ -2554,6 +2570,12 @@ private:
 
   Ref LoadUncachedZeroVector(IR::OpSize Size) {
     return _LoadNamedVectorConstant(Size, IR::NamedVectorConstant::NAMED_VECTOR_ZERO);
+  }
+
+  bool IsZeroVector(Ref Value) {
+    const auto Op = GetOpHeader(WrapNode(Value));
+    return Op->Op == IR::OP_LOADNAMEDVECTORCONSTANT &&
+           Op->C<IR::IROp_LoadNamedVectorConstant>()->Constant == IR::NamedVectorConstant::NAMED_VECTOR_ZERO;
   }
 
   Ref LoadZeroVector(IR::OpSize Size) {
