@@ -784,7 +784,16 @@ DEF_OP(LoadMemTSO) {
       LOGMAN_THROW_A_FMT(IsInline, "expected immediate");
     }
 
-    if (OpSize == IR::OpSize::i8Bit) {
+    if (MemReg == StaticRegisters[X86State::REG_RSP] || MemReg == StaticRegisters[X86State::REG_RBP]) {
+      switch (OpSize) {
+      case IR::OpSize::i8Bit: ldurb(Dst, MemReg, Offset); break;
+      case IR::OpSize::i16Bit: ldurh(Dst, MemReg, Offset); break;
+      case IR::OpSize::i32Bit: ldur(Dst.W(), MemReg, Offset); break;
+      case IR::OpSize::i64Bit: ldur(Dst.X(), MemReg, Offset); break;
+      default: LOGMAN_MSG_A_FMT("Unhandled LoadMemTSO size: {}", OpSize); break;
+      }
+      dmb(ARMEmitter::BarrierScope::ISHLD);
+    } else if (OpSize == IR::OpSize::i8Bit) {
       // 8bit load is always aligned to natural alignment
       const auto Dst = GetReg(Node);
       ldapurb(Dst, MemReg, Offset);
